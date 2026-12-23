@@ -1,0 +1,8 @@
+{
+  "model": "Compact Estate",
+  "plate": "XX 123 AB",
+  "vin": "TMB00000000000000",
+  "bought": "2021-03-18",
+  "mileage_km": 58420,
+  "insurance": {"company": "Northshield", "policy": "NS-2026-55012", "renewal": "2027-02-03"}
+}

@@ -1,0 +1,1844 @@
+"""Tools for the model: ``ls``, ``read``, ``grep`` and, with a confirmation, ``write``, ``edit``, ``bash`` and ``python``."""
+
+import csv
+import difflib
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import threading
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from ombria.agent.connectors import ConnectorError, Connectors, ConnectorTool
+from ombria.agent.instructions import Passage, load_instructions
+from ombria.agent.skills import Skill, find_skills
+from ombria.config.files import private_paths
+from ombria.execution.git import STATE_NAMES, Git
+from ombria.execution.sandbox import (
+    SandboxResult,
+    SandboxUnavailableError,
+    UnsafeWorkdirError,
+    glob_filter,
+    literal_filter,
+    run_sandboxed,
+    run_shell,
+)
+from ombria.formats.audio import AUDIO_EXTENSIONS
+from ombria.formats.cards import describe_file, summarize_file
+from ombria.formats.extract import IMAGE_EXTENSIONS, ExtractedDocument, ExtractionError, extract_text
+from ombria.formats.structure import STRUCTURE_SUFFIXES, StructureError, describe_structure
+from ombria.formats.tables import TABLE_SUFFIXES, WORKBOOK_SUFFIXES, TableError, TableSchema, infer_schemas
+from ombria.masking.masker import ENTITY_LABELS
+from ombria.policy.rules import (
+    DEFAULT_SECRET_GLOBS,
+    NOISY_NAMES,
+    Level,
+    Rules,
+    classify_tree,
+    data_write_globs,
+    match_depth,
+)
+
+MAX_READ_CHARS = 20000
+MAX_LS_ENTRIES = 200
+# the names of at most this many project paths are kept in clear: past it, a name is masked like any text
+MAX_VISIBLE_PATHS = 20000
+MAX_GREP_MATCHES = 100
+MAX_GREP_FILE_BYTES = 1_000_000
+MAX_LINE_CHARS = 300
+MAX_WRITE_CHARS = 200_000
+MAX_PREVIEW_LINES = 40
+MAX_ERROR_CHARS = 500
+
+# A placeholder that the unmasking could not resolve: it must never be written to disk. Only the labels of the masker
+# count, so that text such as ``<T_1>`` in code is not mistaken for one.
+UNRESOLVED_PLACEHOLDER = re.compile(
+    r"<\s*(?:" + "|".join(sorted({*ENTITY_LABELS.values(), "SECRET"})) + r")\s*_\s*\d+\s*>"
+)
+
+# What the model may ask of git: reading, and what changes files or history only when the user can confirm each one.
+GIT_READ_ACTIONS = ("status", "log", "diff", "fetch")
+GIT_WRITE_ACTIONS = ("pull", "commit")
+
+# the most commits one ``log`` shows, and how many it shows when the model does not say
+MAX_GIT_LOG = 50
+DEFAULT_GIT_LOG = 10
+
+# how a ``move`` or ``copy`` is told after it is done
+RELOCATE_DONE = {"move": "moved", "copy": "copied"}
+
+# What the user is asked to confirm: the action, the path inside the root and a clear text preview of the change.
+Confirm = Callable[[str, str, str], bool]
+
+# Where the full output of a command goes: ``(title, text)``, for the user only, never for the model.
+ShowLocal = Callable[[str, str], None]
+
+# Before code changes the data files, a copy of them is kept so the user can refuse the change; above this total
+# size the remaining files stay read-only for the code.
+MAX_SNAPSHOT_BYTES = 200_000_000
+
+# the diff of the data files shown to the user is cut after this many lines
+MAX_DATA_DIFF_LINES = 400
+
+# data files whose change is shown line by line; any other format is shown by size
+TEXT_DATA_SUFFIXES = {".csv", ".tsv", ".json", ".jsonl", ".txt"}
+
+# scripts often write a temporary file next to a table and rename it; these may be written and are removed after
+TEMP_WRITE_GLOB = "*.tmp"
+
+# How a refused file access reads in an output: macOS and Python say "Operation not permitted", shells "Permission
+# denied". Only then are the closed files looked for in the output, to tell the model why the code failed.
+REFUSED_ACCESS = re.compile(r"Operation not permitted|Permission denied")
+
+# Told to the model when the code tried a file the user hid: the file is not named, as level 1 paths never are. It
+# speaks of those files only, so that the model still runs again the steps that failed for other reasons
+HIDDEN_REFUSAL_NOTE = (
+    "note: some files the code tried are hidden from you by the user (level 1): no code can open them, whatever its "
+    "flags. Only the steps that need them cannot be done: go on with the others, and tell the user which step "
+    "needs the hidden files."
+)
+
+# Told to the model when the code tried a structure-only file without the data flag; it comes first, as it is the one
+# failure the model can fix by itself
+STRUCTURE_REFUSAL_NOTE = (
+    "note: these files are structure-only, so they were closed to the code because `data` was false: {names}. "
+    "They open with data=true: run the steps that need them again with data=true, and their output then stays with "
+    "the user."
+)
+
+# the lines of a Python traceback that only say where the error happened, not what it is
+TRACEBACK_HEADER = "Traceback (most recent call last)"
+
+# What the ``data`` argument of the tools that run code means.
+DATA_FLAG = (
+    "Default false. Set true only when the code must read or change the user's data files (csv, xlsx, json, sqlite) "
+    "that you can only see as a structure: the output is then hidden from you. With false those files cannot be "
+    "opened and the output is yours."
+)
+
+# Told to the model when the folder has structure-only files: it never sees their values, only their schema.
+TABLE_GUIDANCE = (
+    "The data files in the working folder (csv, tsv, xlsx, json, jsonl, sqlite) cannot be read: `read` on one returns "
+    "only its structure (fields, types, formats, how often a field is present, row counts), never a value. Call "
+    "`read` on a data file first and never guess its fields. The structure does not list the values of a field, "
+    "for example the categories of a column: read them at run time with a script. To analyze a data file, write a "
+    "Python script and run it with the `python` tool: `from ombria.formats import load` then `load('file.csv')` "
+    "gives the rows of a table as dictionaries with typed values, a JSON file as parsed data, a JSON lines file as a "
+    "list of documents and a SQLite database as a read-only connection. You never see the values, not even the "
+    "result of your script: its output and the data files it writes stay on the user's computer. So run the script "
+    "once with `data` true and print the result. Any command that does not need those data files (reading help, "
+    "running tests, working on code) is run with `data` false: then the data files cannot be opened and you see the "
+    "output. To learn how a script is used, read its source with `read`. To change a data file (for example to delete "
+    "rows), run the script with `data` true: the change is applied, the user sees exactly which lines changed and "
+    "can undo it, and you are told only how many lines changed. The printed output is shown to the user in a box under your answer and never to "
+    "you. So your answer is one plain sentence in the user's language that says what you computed and that the "
+    "result is shown below, visible only to the user. Do not say you saved a file unless the user asked for one, "
+    "do not say you could not read the result, and do not apologize or repeat the question. If the user wants you to read or discuss the values, tell "
+    "them to set that file to level 3 (Masked) in the file panel. Never run more scripts to try to see the result."
+)
+
+# Binary formats that the extractor reads: their text can be read and searched, but never written back.
+DOCUMENT_SUFFIXES = (".pdf", ".docx", ".eml")
+BINARY_SUFFIXES = (".pdf", ".docx", *WORKBOOK_SUFFIXES, *sorted(IMAGE_EXTENSIONS), *sorted(AUDIO_EXTENSIONS))
+
+# Logger of the tools: names, durations and sizes only, never arguments or results.
+log = logging.getLogger(__name__)
+
+
+class ToolError(Exception):
+    """A tool could not do what was asked. The message is shown to the model."""
+
+
+def structure_card(file: Path, label: str) -> str:
+    """
+    Describe the structure of a file for level 2: a table, a JSON document, a database, or any other file by its counts.
+    It never shows a value.
+
+    :param file: the data file
+    :param label: the name to show
+    :return: the card; fields, types, formats, how often a field is present and row counts
+    :raises ToolError: if the file is not valid
+    """
+    # every other kind of file has its own card, made of numbers only (see ``formats/cards.py``)
+    suffix = file.suffix.lower()
+    header = f"table {label}: structure only, the values are not shown"
+    if suffix not in (*TABLE_SUFFIXES, *STRUCTURE_SUFFIXES):
+        try:
+            return "\n".join([f"{label}: structure only, the values are not shown", *describe_file(file)])
+        except OSError as error:
+            raise ToolError(f"cannot describe {label}: {error.strerror}") from error
+
+    # trees and databases have their own reader
+    if suffix in STRUCTURE_SUFFIXES:
+        try:
+            return "\n".join([f"{label}: structure only, the values are not shown", *describe_structure(file)])
+        except StructureError as error:
+            raise ToolError(f"{error}: {label}") from error
+
+    # infer the schema of every table in the file; a workbook has one per sheet
+    try:
+        schemas = infer_schemas(file)
+    except TableError as error:
+        raise ToolError(f"{error}: {label}") from error
+    lines = [header]
+    for sheet, schema in schemas.items():
+        lines += ([f"sheet {sheet}:"] if sheet else []) + _schema_lines(schema)
+    return "\n".join(lines)
+
+
+def _schema_lines(schema: TableSchema) -> list[str]:
+    """
+    Write the card of one table: dialect, rows, Table Schema fields and empty cells.
+
+    :param schema: the schema of the table
+    :return: the lines of the card; they never contain a value
+    """
+    # an empty table has nothing else to say
+    description = schema.to_table_schema()
+    if not schema.fields:
+        return ["rows: 0", "columns: 0"]
+
+    # how the file is written, how many rows, and the Table Schema with one field per line
+    lines = [f"dialect: {_compact(description['dialect'])}"] if "dialect" in description else []
+    lines.append(f"rows: {schema.row_count}")
+    if schema.inferred_rows < schema.row_count:
+        lines.append(f"types inferred from the first {schema.inferred_rows} rows")
+    lines.append(f"columns: {len(schema.fields)}")
+    lines.append("fields (Table Schema):")
+    lines += [f"  {_compact(item)}" for item in description["fields"]]
+    lines.append(f"missingValues: {_compact(description['missingValues'])}")
+
+    # empty cells by column
+    lines.append("empty cells: " + ", ".join(f"{name} {number}" for name, number in schema.empty_counts.items()))
+    return lines
+
+
+def _compact(value: Any) -> str:
+    """
+    Write a JSON value on one line.
+
+    :param value: a JSON value
+    :return: the compact JSON text, with non-ASCII characters kept
+    """
+    # no spaces after separators, so each field fits one short line
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def table_summary(file: Path) -> str:
+    """
+    Describe a table in a few words for a listing.
+
+    :param file: the table file
+    :return: for example ``(table: 60 rows, 4 columns)``, or an empty text when the file cannot be read as a table
+    """
+    # a text table has its own numbers, a workbook is summarized by its sheets
+    try:
+        schemas = infer_schemas(file)
+    except (TableError, OSError):
+        return ""
+    if len(schemas) == 1:
+        schema = next(iter(schemas.values()))
+        return f"(table: {schema.row_count} rows, {len(schema.fields)} columns)"
+    return f"(table: {len(schemas)} sheets)"
+
+
+def _schema(
+    name: str,
+    description: str,
+    properties: dict[str, str],
+    required: list[str],
+    flags: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the description of one tool in the OpenAI-compatible ``tools`` format.
+
+    :param name: the name of the tool
+    :param description: what the tool does, for the model
+    :param properties: the string arguments of the tool, from name to description
+    :param required: the names of the arguments that must be given
+    :param flags: the true or false arguments of the tool, from name to description
+    :return: the tool definition
+    """
+    # describe every argument as a string, the flags as booleans, and wrap everything in the function format
+    arguments = {key: {"type": "string", "description": text} for key, text in properties.items()}
+    arguments |= {key: {"type": "boolean", "description": text} for key, text in (flags or {}).items()}
+    parameters = {"type": "object", "properties": arguments, "required": required}
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
+
+
+def _data_diff(name: str, before: bytes, after: bytes | None) -> tuple[list[str], int, int]:
+    """
+    Describe the change of one data file for the user.
+
+    :param name: the file, relative to the working folder
+    :param before: the bytes before the run
+    :param after: the bytes after the run, or None when the code deleted it
+    :return: the lines of a diff with real values, for the user only, and the number of removed and added lines
+    """
+    # a text table is compared line by line, anything else only by size
+    if PurePosixPath(name).suffix.lower() not in TEXT_DATA_SUFFIXES:
+        size = "deleted" if after is None else f"{len(before)} -> {len(after)} bytes"
+        return [f"--- {name}: binary file changed ({size})"], 0, 0
+    old = before.decode("utf-8", errors="replace").splitlines()
+    new = after.decode("utf-8", errors="replace").splitlines() if after is not None else []
+    lines = list(difflib.unified_diff(old, new, f"{name} (before)", f"{name} (after)", n=0, lineterm=""))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    return lines, removed, added
+
+
+def shorten_error(text: str) -> str:
+    """
+    Shorten an error so that it carries no number: the model sees the kind of error, not a value.
+
+    The frames of a Python traceback (its header and indented lines) are left out, so that when several steps of a
+    command fail the model still sees one line for each failure, and not only the frames of the last one.
+
+    :param text: the standard error of a command
+    :return: the last ``MAX_ERROR_CHARS`` characters of the lines that say what failed, with every digit replaced by
+        ``#``
+    """
+    # keep the lines that say what failed, as the frames only say where; an error made only of indented lines stays whole
+    lines = [
+        line
+        for line in text.strip().splitlines()
+        if line.strip() and not line[0].isspace() and not line.startswith(TRACEBACK_HEADER)
+    ]
+    kept = "\n".join(lines) or text.strip()
+
+    # numbers are not recognized as personal data, so they never leave; the last failures are the most useful
+    return re.sub(r"\d", "#", kept)[-MAX_ERROR_CHARS:]
+
+
+def _full_output(result: SandboxResult) -> str:
+    """
+    Write the whole output of a run, for the user.
+
+    :param result: the result of the sandbox
+    :return: exit code, then standard output and standard error
+    """
+    # one block per stream, skipping the empty ones
+    lines = [f"exit code: {result.exit_code}" + (" (timed out)" if result.timed_out else "")]
+    lines += [f"{label}:\n{text}" for label, text in (("stdout", result.stdout), ("stderr", result.stderr)) if text]
+    return "\n".join(lines)
+
+
+def _entry_level(entries: list[dict[str, Any]], name: str) -> Level | None:
+    """
+    Find the level of a file in a classified list.
+
+    :param entries: the entries of ``classify_tree``
+    :param name: a path relative to the working folder
+    :return: its level, or None when it is not listed (for example below a level 1 folder)
+    """
+    # the first entry with that path
+    for entry in entries:
+        if entry["path"] == name:
+            return Level(entry["level"])
+    return None
+
+
+class ToolBox:
+    """
+    The tools, confined to a working directory. ``write`` and ``edit`` exist only when a confirmation is given.
+
+    :ivar root: the resolved working directory, outside of which nothing can be read
+    :ivar rules: the rules that classify paths and say how far to protect
+    :ivar schemas: the tool definitions to send to the model
+    :ivar external_tools: the names of the tools whose schemas come from connector servers, not from this program
+    :ivar withheld: how many times a file was hidden (level 1) or only described (level 2), by level
+    :ivar confirm: asked ``(action, path, preview)`` before every change or command; the preview is clear text, for the
+        user only
+    :ivar show_local: receives ``(title, text)`` with the full output of a command, for the user only, or None
+    :ivar last_secrets_only: whether the last result comes only from level 4 files, so only secrets are masked
+    :ivar before_change: called with the file just before ``write`` or ``edit`` changes it; returns the number of the
+        saved copy, or None
+    :ivar keep_copies: called with the copies of the data files a command changed, so the user can undo; returns the
+        number of the change, or None
+    :ivar last_change: the number of the copy saved by the last change of the model
+    :ivar cancel: set to stop a running command at once, or None
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        rules: Rules | None = None,
+        confirm: Confirm | None = None,
+        show_local: ShowLocal | None = None,
+    ) -> None:
+        """
+        Create the tools for a working directory.
+
+        :param root: the working directory
+        :param rules: the rules of the session, or None for the defaults
+        :param confirm: asked before every change or command, or None to offer no tool that changes files or runs code
+        :param show_local: where the full output of a command goes for the user, or None to show it nowhere
+        :return: nothing
+        """
+        # resolve the root once, so every later check compares real paths
+        self.root = root.resolve()
+        self.rules = Rules() if rules is None else rules
+        self.withheld: Counter[Level] = Counter()
+        self._agent_files: set[str] = set()
+        self.confirm = confirm
+        self.show_local = show_local
+        self.last_secrets_only = False
+        self.before_change: Callable[[Path], int | None] | None = None
+        self.keep_copies: Callable[[dict[Path, bytes | None]], int | None] | None = None
+        self.last_change: int | None = None
+        self.cancel: threading.Event | None = None
+        self._extracted: dict[Path, tuple[int, ExtractedDocument]] = {}
+
+        # the key and the files of this program are level 1 even when the open folder contains them
+        self.private = private_paths()
+
+        # map each tool name to the method that runs it
+        self._tools: dict[str, Callable[..., str]] = {"ls": self.ls, "read": self.read, "grep": self.grep}
+
+        # the tools whose schemas come from outside (connector servers): their descriptions are masked when sent
+        self.external_tools: set[str] = set()
+
+        # the skills of the project: a tool loads one of them, only when there is at least one the model may read
+        self._skills = {skill.name: skill for skill in find_skills(self.root) if self._skill_readable(skill)}
+        if self._skills:
+            self._tools["skill"] = self.skill
+
+        # describe the tools for the model
+        self.schemas = [
+            _schema("ls", "List the files and folders of a directory.", {"path": "directory, default '.'"}, []),
+            _schema(
+                "read",
+                "Read a text file, or the text of a PDF, Word, email or spreadsheet file.",
+                {"path": "file to read"},
+                ["path"],
+            ),
+            _schema(
+                "grep",
+                "Search a regular expression in the text files (also PDF, Word and email) of a file or directory.",
+                {"pattern": "regular expression", "path": "file or directory, default '.'"},
+                ["pattern"],
+            ),
+        ]
+
+        if self._skills:
+            self.schemas.append(
+                _schema(
+                    "skill", "Load the instructions of a skill, by name.", {"name": "the name of the skill"}, ["name"]
+                )
+            )
+
+        # the tools that change files or run code exist only when the user can confirm each one
+        if confirm is not None:
+            self._tools.update(
+                {
+                    "write": self.write,
+                    "edit": self.edit,
+                    "move": self.move,
+                    "copy": self.copy,
+                    "bash": self.bash,
+                    "python": self.python,
+                }
+            )
+            self.schemas += [
+                _schema(
+                    "write",
+                    "Create or overwrite a text file. The user must confirm.",
+                    {"path": "file to write", "content": "the whole new content"},
+                    ["path", "content"],
+                ),
+                _schema(
+                    "edit",
+                    "Replace one exact piece of text in a file. It must appear exactly once. The user must confirm.",
+                    {"path": "file to edit", "old_text": "text to replace", "new_text": "replacement"},
+                    ["path", "old_text", "new_text"],
+                ),
+                _schema(
+                    "move",
+                    "Move or rename one file, of any format, to a new path. The destination must not exist. The "
+                    "level of the destination cannot be more open than the level of the file. The user must confirm.",
+                    {"source": "file to move", "destination": "the new path, with the file name"},
+                    ["source", "destination"],
+                ),
+                _schema(
+                    "copy",
+                    "Copy one file, of any format, to a new path. The destination must not exist. The level of the "
+                    "destination cannot be more open than the level of the file. The user must confirm.",
+                    {"source": "file to copy", "destination": "the new path, with the file name"},
+                    ["source", "destination"],
+                ),
+                _schema(
+                    "bash",
+                    "Run a shell command in the working directory, in a sandbox with no network. Write results to "
+                    "files. The user must confirm.",
+                    {"command": "the command line"},
+                    ["command"],
+                    {"data": DATA_FLAG},
+                ),
+                _schema(
+                    "python",
+                    "Run a Python script in the working directory, in a sandbox with no network. Write results to "
+                    "files. Read a table with `from ombria.formats import load`: `load('file.csv')` gives rows as "
+                    "dictionaries with typed values (date, Decimal, int, bool, str, None when missing), `.columns`, "
+                    "`.schema` and `len()`. The user must confirm.",
+                    {"script": "the Python source code"},
+                    ["script"],
+                    {"data": DATA_FLAG},
+                ),
+            ]
+
+        # git exists only inside a repository; what changes files or history needs the user to confirm, like write. No
+        # hook runs for the model: a hook is a program, and the model may have written the folder that holds it
+        self._git = Git(self.root, hooks=False)
+        if self._git.is_repo():
+            self._tools["git"] = self.git
+            self.schemas.append(self._git_schema())
+
+    def _git_schema(self) -> dict[str, Any]:
+        """
+        Describe the ``git`` tool, naming only the actions this session can do.
+
+        :return: the tool definition
+        """
+        # the actions that change files or history are named only when the user can confirm each one
+        reading = (
+            "status lists the changed files, log the latest commits, diff shows the changes of a file or folder, "
+            "fetch downloads what is new on the remote."
+        )
+        writing = (
+            " pull brings in the remote changes when no merge is needed, and commit commits the changed files "
+            "under path (all of them by default) with a message; files you cannot see are never committed. The user "
+            "must confirm both."
+        )
+        return _schema(
+            "git",
+            f"Use git on the project. {reading}{writing if self.confirm is not None else ''} Nothing else exists.",
+            {
+                "action": "one of " + ", ".join(self._git_actions()),
+                "path": "file or folder for diff, log and commit; default the whole project",
+                "message": "the commit message, for commit",
+                "count": f"how many commits log shows, at most {MAX_GIT_LOG}; default {DEFAULT_GIT_LOG}",
+            },
+            ["action"],
+            {"staged": "for diff: show the staged changes instead of the changes still to stage"},
+        )
+
+    def _git_actions(self) -> tuple[str, ...]:
+        """
+        List the git actions this session may use.
+
+        :return: the reading actions, and the ones that change things when the user can confirm
+        """
+        # without a confirmation the model can only look
+        return GIT_READ_ACTIONS + (GIT_WRITE_ACTIONS if self.confirm is not None else ())
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> str:
+        """
+        Run a tool, turning any failure into a message for the model.
+
+        :param name: the name of the tool
+        :param arguments: the arguments, already unmasked
+        :return: the output of the tool, or an error message
+        """
+        # run the tool and report problems as text, so the model can correct itself
+        self.last_secrets_only = False
+        try:
+            if name not in self._tools:
+                raise ToolError(f"unknown tool '{name}'")
+            return self._tools[name](**arguments)
+        except ToolError as error:
+            return f"error: {error}"
+        except TypeError:
+            return f"error: invalid arguments for '{name}'"
+        except OSError as error:
+            return f"error: {error.strerror or type(error).__name__}"
+
+    def ls(self, path: str = ".") -> str:
+        """
+        List a directory, folders first and with a trailing slash.
+
+        :param path: the directory, relative to the working directory
+        :return: one entry per line, truncated after ``MAX_LS_ENTRIES``
+        :raises ToolError: if the path is outside the root or is not a directory
+        """
+        # check that the path is a directory inside the root
+        directory = self._resolve(path)
+        if not directory.is_dir():
+            raise ToolError(f"not a directory: {path}")
+
+        # list folders first, then files
+        entries = sorted(directory.iterdir(), key=lambda item: (not item.is_dir(), item.name))
+        visible = [item for item in entries if self._level(item) != Level.HIDDEN]
+        self.withheld[Level.HIDDEN] += len(entries) - len(visible)
+        entries = visible
+        lines = [self._listing(item) for item in entries[:MAX_LS_ENTRIES]]
+
+        # say when the list was cut and return it
+        if len(entries) > MAX_LS_ENTRIES:
+            lines.append(f"... {len(entries) - MAX_LS_ENTRIES} more entries not shown")
+        return "\n".join(lines) or "(empty directory)"
+
+    def visible_paths(self) -> list[str]:
+        """
+        List the files and folders the model may see, so their names are never masked: every path but level 1.
+
+        :return: the paths relative to the working folder, at most ``MAX_VISIBLE_PATHS`` of them
+        """
+        # classify the tree by name only, without the noise folders, and leave level 1 out
+        entries = classify_tree(self.rules, self.root, skip=NOISY_NAMES)
+        visible = [
+            entry["path"]
+            for entry in entries
+            if entry["level"] != Level.HIDDEN and not self._is_private(self.root / entry["path"])
+        ]
+        return visible[:MAX_VISIBLE_PATHS]
+
+    def _listing(self, item: Path) -> str:
+        """
+        Write the line of a listing: the name, with a trailing slash for a folder or a summary for a hidden table.
+
+        :param item: a file or folder
+        :return: the name, followed by the size of a table whose values are hidden from the model
+        """
+        # folders end with a slash
+        if item.is_dir():
+            return f"{item.name}/"
+
+        # a file the model cannot read says what it is, so the model knows to ask for its card
+        hidden = self._level(item) == Level.STRUCTURE
+        summary = ""
+        if hidden:
+            summary = table_summary(item) if item.suffix.lower() in TABLE_SUFFIXES else summarize_file(item)
+        return f"{item.name}  {summary}" if summary else item.name
+
+    def add_connectors(self, connectors: Connectors | None) -> None:
+        """
+        Offer the tools of the user's MCP servers to the model.
+
+        A tool that only reads runs at once; any other tool is confirmed first, with the real arguments shown to the
+        user only, and exists only when a confirmation is given. A tool of a server made for some folders is left out
+        when this session works elsewhere. Called again, it replaces the tools of the servers it added before, so a
+        change of the configuration reaches a conversation that is open.
+
+        :param connectors: the started servers, or None to remove the tools of servers
+        :return: nothing
+        """
+        # forget the tools of the servers offered before
+        for name in self.external_tools:
+            self._tools.pop(name, None)
+        self.schemas = [schema for schema in self.schemas if schema["function"]["name"] not in self.external_tools]
+        self.external_tools = set()
+        if connectors is None:
+            return
+
+        # one function per tool, described with the schema the server gave
+        for tool in connectors.tools:
+            if (
+                tool.level == Level.HIDDEN
+                or not tool.offered_in(self.root)
+                or (not tool.read_only and self.confirm is None)
+            ):
+                continue
+            self._tools[tool.name] = self._connector_function(connectors, tool)
+            self.external_tools.add(tool.name)
+            suffix = "" if tool.read_only else " The user must confirm."
+            self.schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": (tool.description + suffix).strip(),
+                        "parameters": tool.parameters,
+                    },
+                }
+            )
+
+    def _connector_function(self, connectors: Connectors, tool: ConnectorTool) -> Callable[..., str]:
+        """
+        Build the function that runs one tool of a server.
+
+        :param connectors: the started servers
+        :param tool: the tool
+        :return: a function taking the arguments of the call
+        """
+
+        def run(**arguments: Any) -> str:
+            """
+            Confirm when needed, call the server and return its text.
+
+            :param arguments: the arguments of the call, in clear text
+            :return: the text of the result
+            :raises ToolError: if the user denies or the server fails
+            """
+            # the user sees what would leave for the server, with the real values
+            if not tool.read_only and not self.confirm(
+                "connector", tool.name, json.dumps(arguments, ensure_ascii=False, indent=2, default=str)
+            ):
+                raise ToolError("user denied the action: nothing was done")
+            try:
+                text = connectors.call(tool.name, arguments, self.cancel)
+            except ConnectorError as error:
+                raise ToolError(str(error)) from error
+
+            # a server at level 4 is trusted to return nothing private: only the secrets are masked in its results
+            self.last_secrets_only = tool.level == Level.CLEAR
+            return text
+
+        return run
+
+    def _skill_readable(self, skill: Skill) -> bool:
+        """
+        Say whether the model may see a skill: hidden and structure-only files are not offered.
+
+        :param skill: the skill
+        :return: True if its file has level 3 or 4
+        """
+        # the skill is text from a file, so it follows the level of that file like any other
+        return self.rules.classify_path(skill.path).level in {Level.MASKED, Level.CLEAR}
+
+    def skill(self, name: str) -> str:
+        """
+        Return the instructions of a skill, as ``read`` would return its file.
+
+        :param name: the name of the skill
+        :return: the content of its ``SKILL.md``, with the level of that file applied
+        :raises ToolError: if there is no such skill
+        """
+        # only the listed skills can be loaded, and the file is read like any other
+        if name not in self._skills:
+            raise ToolError(f"unknown skill '{name}'; the skills are: {', '.join(sorted(self._skills))}")
+        return self.read_as_model(self._skills[name].path)
+
+    def skill_guidance(self) -> str:
+        """
+        Describe the skills for the system prompt, in clear text; the caller masks it.
+
+        :return: one line per skill, or an empty text when there are none
+        """
+        # the model sees only names and descriptions until it loads one
+        if not self._skills:
+            return ""
+        lines = [f"- {skill.name}: {skill.description}" for skill in self._skills.values()]
+        return (
+            "This folder has skills: instructions for a kind of task. When a request matches one, call the tool "
+            "'skill' with its name first, then follow it.\n" + "\n".join(lines)
+        )
+
+    def instruction_passages(self) -> list[Passage]:
+        """
+        Load the instructions of the project (``AGENTS.md``, with its imports) for the system prompt.
+
+        :return: the passages, in clear text; the caller masks each one by its level. Files that are hidden or only
+            described are left out, like any file that the model may not read
+        """
+        # the same levels as every other tool, so a file closed to the model is closed here too
+        return load_instructions(self.root, self._level)
+
+    def table_guidance(self) -> str:
+        """
+        Explain to the model how to work with tables whose values it cannot read.
+
+        :return: the text, or an empty text unless tools that run code exist and the working folder has a
+            structure-only file
+        """
+        # only when the model can run scripts and there is at least one structure-only file
+        if self.confirm is None or not self._guards_data():
+            return ""
+        return TABLE_GUIDANCE
+
+    def _guards_data(self) -> bool:
+        """
+        Tell whether the working folder has a file whose values must not leave (level 2, structure only).
+
+        :return: True when such a file exists; then scripts may write only data files and their output stays here
+        """
+        # a script may read any file, so one structure-only file is enough
+        entries = classify_tree(self.rules, self.root)
+        return any(entry["level"] == Level.STRUCTURE and not entry["is_dir"] for entry in entries)
+
+    def read(self, path: str) -> str:
+        """
+        Read a text file, or the extracted text of a PDF, docx, email or workbook with a one-line header.
+
+        :param path: the file, relative to the working directory
+        :return: the content, truncated after ``MAX_READ_CHARS`` characters
+        :raises ToolError: if the path is outside the root, is not a file, is not text or cannot be extracted
+        """
+        # the tool of the model always reads the file on disk
+        return self.read_as_model(path)
+
+    def read_as_model(self, path: str, text: str | None = None) -> str:
+        """
+        Return what the ``read`` tool gives the model for a file, optionally for a text not yet saved.
+
+        This is not a tool of the model: the app uses it to show a file as the model would see it, with the text that
+        the user is typing, using the same level and protection decisions as ``read``.
+
+        :param path: the file, relative to the working directory, which decides the level
+        :param text: the content to use instead of the one on disk, or None to read the file
+        :return: the content, or the structure card of a table, truncated after ``MAX_READ_CHARS`` characters
+        :raises ToolError: if the path is outside the root, is not a file, is not text or cannot be extracted
+        """
+        # check that the path is a file inside the root
+        file = self._resolve(path)
+        if not file.is_file():
+            raise ToolError(f"not a file: {path}")
+
+        # a structure-only file is only described; level 4 files are sent clear except secrets
+        classification = self.rules.classify_path(file.relative_to(self.root))
+        if classification.level == Level.STRUCTURE:
+            self.withheld[Level.STRUCTURE] += 1
+            return structure_card(file, path)
+        self.last_secrets_only = classification.level == Level.CLEAR
+
+        # return the text, cutting it when too long
+        if text is None:
+            text = self._read_content(file, path, with_header=True)
+        if len(text) > MAX_READ_CHARS:
+            return text[:MAX_READ_CHARS] + f"\n... truncated, {len(text) - MAX_READ_CHARS} more characters"
+        return text
+
+    def grep(self, pattern: str, path: str = ".") -> str:
+        """
+        Search a regular expression in a file or in the text files below a directory.
+
+        :param pattern: the regular expression
+        :param path: the file or directory, relative to the working directory
+        :return: lines like ``file:number: text``, truncated after ``MAX_GREP_MATCHES`` matches
+        :raises ToolError: if the pattern is not valid or the path is outside the root
+        """
+        # compile the pattern and find where to search
+        try:
+            regex = re.compile(pattern)
+        except re.error as error:
+            raise ToolError(f"invalid pattern: {error}") from error
+        start = self._resolve(path)
+
+        # collect matching lines, stopping one past the limit to know whether it was reached
+        matches: list[str] = []
+        skipped_before = sum(self.withheld.values())
+        files = self._files(start)
+        self.last_secrets_only = bool(files) and all(self._level(file) == Level.CLEAR for file in files)
+        for file in files:
+            try:
+                lines = self._read_content(file, str(file), searchable_only=True).splitlines()
+            except (ToolError, OSError):
+                continue
+            for number, line in enumerate(lines, start=1):
+                if regex.search(line):
+                    matches.append(f"{file.relative_to(self.root)}:{number}: {line[:MAX_LINE_CHARS]}")
+            if len(matches) > MAX_GREP_MATCHES:
+                break
+
+        # say when the output was cut, and when files were not searched: "no matches" would be misleading
+        if len(matches) > MAX_GREP_MATCHES:
+            matches = matches[:MAX_GREP_MATCHES] + [f"... more than {MAX_GREP_MATCHES} matches, truncated"]
+        if sum(self.withheld.values()) > skipped_before:
+            matches.append(
+                "note: some files were not searched because they are hidden or structure only; "
+                "this is final, do not search them again"
+            )
+        return "\n".join(matches) or "no matches"
+
+    def write(self, path: str, content: str) -> str:
+        """
+        Create or overwrite a text file, after the user confirms.
+
+        :param path: the file, relative to the working directory
+        :param content: the whole new content, already unmasked
+        :return: a short message without the content
+        :raises ToolError: if the path is not allowed, the content is too long or has unresolved placeholders, or the
+            user denies
+        """
+        # check the target and the content, and read what is replaced
+        file = self._writable(path, content)
+        if file.is_dir():
+            raise ToolError(f"not a file: {path}")
+        old = self._read_text(file, path) if file.exists() else ""
+
+        # ask the user, then create the folders inside the root and write
+        self._ask("overwrite" if file.exists() else "create", file, old, content)
+        self._save_copy(file)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding="utf-8")
+        return f"wrote {len(content)} characters to {path}"
+
+    def edit(self, path: str, old_text: str, new_text: str) -> str:
+        """
+        Replace one exact piece of text in a file, after the user confirms.
+
+        :param path: the file, relative to the working directory
+        :param old_text: the text to replace, already unmasked; it must appear exactly once
+        :param new_text: the replacement, already unmasked
+        :return: a short message without the text
+        :raises ToolError: if the path is not allowed, the text is not found or not unique, or the user denies
+        """
+        # check the target, and that the text to replace identifies one place
+        file = self._writable(path, new_text, old_text)
+        if not file.is_file():
+            raise ToolError(f"no such file or directory: {path}")
+        if not old_text:
+            raise ToolError("old_text must not be empty")
+        old = self._read_text(file, path)
+        count = old.count(old_text)
+        if count != 1:
+            raise ToolError("old_text not found" if count == 0 else f"old_text is not unique: {count} occurrences")
+
+        # ask the user, then write the new content
+        new = old.replace(old_text, new_text)
+        self._ask("edit", file, old, new)
+        self._save_copy(file)
+        file.write_text(new, encoding="utf-8")
+        return f"replaced 1 occurrence in {path}"
+
+    def move(self, source: str, destination: str) -> str:
+        """
+        Move or rename one file, after the user confirms.
+
+        :param source: the file, relative to the working directory
+        :param destination: the new path, with the file name
+        :return: a short message
+        :raises ToolError: see ``_relocate``
+        """
+        # the same rules as a copy; only the last step differs
+        return self._relocate("move", source, destination)
+
+    def copy(self, source: str, destination: str) -> str:
+        """
+        Copy one file, after the user confirms.
+
+        :param source: the file, relative to the working directory
+        :param destination: the new path, with the file name
+        :return: a short message
+        :raises ToolError: see ``_relocate``
+        """
+        # the same rules as a move; only the last step differs
+        return self._relocate("copy", source, destination)
+
+    def _relocate(self, action: str, source: str, destination: str) -> str:
+        """
+        Move or copy one file inside the working directory.
+
+        Only a file can be given, and the destination must be a new name. The destination may not be more open than
+        the source, so the model cannot make a file visible by changing its name or folder: a table named ``.txt``
+        would go from structure only to masked text.
+
+        :param action: ``move`` or ``copy``
+        :param source: the file, relative to the working directory
+        :param destination: the new path, with the file name
+        :return: a short message
+        :raises ToolError: if a path is outside the root or hidden, a placeholder is unknown, the source is not a file or
+            is a link, the destination exists or is more open than the source, a path to change is
+            protected, or the user denies
+        """
+        # unresolved placeholders would end up in the name of a file as they are
+        self._reject_placeholders("changed", source, destination)
+
+        # the source is a plain file the model may know about; links are not followed, so no one can move their target
+        origin = self._resolve(source)
+        if (self.root / source).is_symlink():
+            raise ToolError(f"links are not followed: {source}")
+        if not origin.is_file():
+            raise ToolError(f"not a file: {source}")
+
+        # the destination is a new name, at the same level or more closed
+        target = self._resolve(destination, must_exist=False)
+        if target.exists():
+            raise ToolError(f"already exists: {destination}")
+
+        # a protected file cannot be moved away, and nothing can be put in a protected place
+        if action == "move":
+            self._reject_protected(origin)
+        self._reject_protected(target)
+        if self._level(target) > self._level(origin):
+            raise ToolError("the destination is more open than the file: choose a name or folder at the same level")
+
+        # ask the user, then make the folders inside the root and do it
+        if not self.confirm(action, f"{source} -> {destination}", f"{action} {source}\n  to {destination}"):
+            raise ToolError(f"user denied the change: nothing was {RELOCATE_DONE[action]}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if action == "move":
+            shutil.move(origin, target)
+        else:
+            shutil.copy2(origin, target)
+        return f"{RELOCATE_DONE[action]} {source} to {destination}"
+
+    def git(
+        self, action: str, path: str = "", message: str = "", count: str = str(DEFAULT_GIT_LOG), staged: bool = False
+    ) -> str:
+        """
+        Run one of the few git actions of the model, showing only what its level allows.
+
+        :param action: ``status``, ``log``, ``diff`` and ``fetch``; with a confirmation also ``pull`` and ``commit``
+        :param path: the file or folder for ``diff``, ``log`` and ``commit``; empty for the whole project
+        :param message: the commit message, for ``commit``
+        :param count: how many commits ``log`` shows
+        :param staged: for ``diff``, show the staged changes instead of the others
+        :return: the result as text, without the files that are hidden from the model
+        :raises ToolError: if the action is unknown or not allowed here, git fails, or the user denies
+        """
+        # only the actions of this session exist
+        if action not in self._git_actions():
+            raise ToolError(f"unknown git action '{action}'; use one of: {', '.join(self._git_actions())}")
+        target = self._git_target(path)
+
+        # git reports its failures as ValueError, with the first line of its message
+        try:
+            if action == "status":
+                return self._git_status()
+            if action == "log":
+                return self._git_log(target, count)
+            if action == "diff":
+                return self._git_diff(target, staged)
+            if action == "fetch":
+                self._git.fetch()
+                return "fetched what is new on the remote"
+            if action == "pull":
+                return self._git_pull()
+            return self._git_commit(target, message)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+
+    def _git_target(self, path: str) -> str:
+        """
+        Check the path given to git and write it as git wants it.
+
+        :param path: a file or folder, relative to the working directory, or an empty text for all of it
+        :return: the path relative to the root with ``/``, or an empty text for the whole project
+        :raises ToolError: if the path is outside the root or hidden from the model
+        """
+        # a path that may be deleted need not exist, but a hidden one is never named
+        if not path or path == ".":
+            return ""
+        self._reject_placeholders("changed", path)
+        resolved = (self.root / path).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ToolError(f"path outside the working directory: {path}")
+        if self._level(resolved) == Level.HIDDEN:
+            self.withheld[Level.HIDDEN] += 1
+            raise ToolError(f"no such file or directory: {path}")
+        return resolved.relative_to(self.root).as_posix()
+
+    def _git_status_of_repo(self) -> dict[str, Any]:
+        """
+        Read the status of the repository.
+
+        :return: the status of git, see ``Git.status``
+        :raises ToolError: if the folder is not a repository any more
+        """
+        # the repository may have been removed since the tool was offered
+        status = self._git.status()
+        if not status.get("repo"):
+            raise ToolError("this folder is not a git repository")
+        return status
+
+    def _git_changes(self, status: dict[str, Any], key: str, target: str) -> list[dict[str, str]]:
+        """
+        List the changed files under a path, without those hidden from the model.
+
+        :param status: the status of git
+        :param key: ``staged`` or ``changes``, as in the status of git
+        :param target: the path from ``_git_target``
+        :return: the entries of the status, each with ``path`` and ``state``
+        """
+        # a hidden file is counted and left out, so not even its name is shown
+        found = []
+        for item in status[key]:
+            if target and item["path"] != target and not item["path"].startswith(target + "/"):
+                continue
+            if self._level(self.root / item["path"]) == Level.HIDDEN:
+                self.withheld[Level.HIDDEN] += 1
+                continue
+            found.append(item)
+        return found
+
+    def _git_status(self) -> str:
+        """
+        Describe the branch and the changed files.
+
+        :return: the branch, how far it is from the remote, and the staged and unstaged files that are not hidden
+        """
+        # the branch line first, then the two lists with the name of each state
+        status = self._git_status_of_repo()
+        lines = [f"branch {status['branch']}" + self._distance(status["ahead"], status["behind"])]
+        for title in ("staged", "changes"):
+            items = self._git_changes(status, title, "")
+            if items:
+                lines.append(f"{title}:")
+                lines += [f"  {STATE_NAMES.get(item['state'], item['state'])} {item['path']}" for item in items]
+        return "\n".join(lines) if len(lines) > 1 else lines[0] + "\nno changes to show"
+
+    @staticmethod
+    def _distance(ahead: int, behind: int) -> str:
+        """
+        Write how far a branch is from its remote.
+
+        :param ahead: commits the branch has and the remote has not
+        :param behind: commits the remote has and the branch has not
+        :return: for example `` (ahead 1, behind 2)``, or an empty text when both are zero
+        """
+        # nothing to say when the branch is level with the remote
+        return f" (ahead {ahead}, behind {behind})" if ahead or behind else ""
+
+    def _git_log(self, target: str, count: str) -> str:
+        """
+        List the latest commits, with no author and no file names.
+
+        :param target: the path to follow, or an empty text
+        :param count: how many, as text, at most ``MAX_GIT_LOG``
+        :return: one line per commit, or a note when there is none
+        :raises ToolError: if ``count`` is not a number
+        """
+        # the number is cut to the limit, not refused
+        try:
+            number = min(max(int(count), 1), MAX_GIT_LOG)
+        except (TypeError, ValueError):
+            raise ToolError("count must be a number") from None
+        return "\n".join(self._git.log(number, target)) or "no commits"
+
+    def _git_diff(self, target: str, staged: bool) -> str:
+        """
+        Show the changes of the files the model may see.
+
+        A file that is only described (level 2) is named without its lines; a hidden one is not named. The text is
+        masked like any result, and only its secrets when every file shown is level 4.
+
+        :param target: the path to look at, or an empty text for all of them
+        :param staged: true for the staged changes
+        :return: the diffs, cut when long, or a note when there is nothing to show
+        """
+        # one section per file, by the level of the file
+        sections: list[str] = []
+        levels: set[Level] = set()
+        status = self._git_status_of_repo()
+        for item in self._git_changes(status, "staged" if staged else "changes", target):
+            level = self._level(self.root / item["path"])
+            if level == Level.STRUCTURE:
+                self.withheld[Level.STRUCTURE] += 1
+                sections.append(f"{item['path']}: changed (structure only, the lines are not shown)")
+                continue
+            levels.add(level)
+            sections.append(f"diff {item['path']}\n" + self._git.diff(item["path"], staged, item["state"] == "?"))
+
+        # level 4 alone keeps its text clear except the secrets; anything else is masked in full
+        self.last_secrets_only = levels == {Level.CLEAR}
+        text = "\n".join(sections) or "no changes to show"
+        if len(text) > MAX_READ_CHARS:
+            return text[:MAX_READ_CHARS] + f"\n... truncated, {len(text) - MAX_READ_CHARS} more characters"
+        return text
+
+    def _git_pull(self) -> str:
+        """
+        Bring in the remote changes of the current branch, after the user confirms.
+
+        :return: a short message
+        :raises ToolError: if the user denies
+        """
+        # the files of the folder change, so the user decides
+        status = self._git_status_of_repo()
+        preview = f"git pull --ff-only\nbranch {status['branch']}{self._distance(status['ahead'], status['behind'])}"
+        if not self.confirm("git", "pull", preview):
+            raise ToolError("user denied the action: nothing was done")
+        self._git.pull()
+        return "pulled the remote changes"
+
+    def _git_commit(self, target: str, message: str) -> str:
+        """
+        Stage the changed files under a path that the model may see, and commit them, after the user confirms.
+
+        What was staged before is committed too, and the user sees it in the question. A hidden file is never staged,
+        and one that is staged already stops the commit.
+
+        :param target: the path to commit, or an empty text for all of it
+        :param message: the commit message
+        :return: the short hash of the commit and how many files it holds
+        :raises ToolError: if there is nothing to commit, a hidden file is staged or something is staged outside the
+            folder, the message is empty or has an unknown placeholder, or the user denies
+        """
+        # the message goes into the history as it is written, so it needs no unknown placeholder
+        if not message.strip():
+            raise ToolError("write a commit message")
+        self._reject_placeholders("committed", message)
+
+        # a hidden file already in the index would be committed with the rest
+        status = self._git_status_of_repo()
+        if any(self._level(self.root / item["path"]) == Level.HIDDEN for item in status["staged"]):
+            raise ToolError("a hidden file is staged: take it out of the commit first")
+        if self._git.staged_outside():
+            raise ToolError("something outside this folder is staged: commit it yourself first")
+        staged = [item["path"] for item in self._git_changes(status, "staged", "")]
+        wanted = [item["path"] for item in self._git_changes(status, "changes", target)]
+        files = sorted({*staged, *wanted})
+        if not files:
+            raise ToolError("nothing to commit")
+
+        # the user sees the message and every file that goes in
+        preview = f"{message}\n\n" + "\n".join(f"  {path}" for path in files)
+        if not self.confirm("git", "commit", preview):
+            raise ToolError("user denied the action: nothing was done")
+        self._git.stage(wanted)
+        return f"committed {self._git.commit(message)}: {len(files)} file(s)"
+
+    def bash(self, command: str, data: bool = False) -> str:
+        """
+        Run a shell command in the sandbox, after the user confirms.
+
+        :param command: the command line, already unmasked
+        :param data: true when the command works on the data files, see ``_run``
+        :return: what the model may know about the run, see ``_run``
+        :raises ToolError: if the command is not acceptable, the user denies or the sandbox is not available
+        """
+        # the same path as every code the model writes
+        return self._run("bash", command, lambda **options: run_shell(command, self.root, **options), data)
+
+    def python(self, script: str, data: bool = False) -> str:
+        """
+        Run a Python script in the sandbox, after the user confirms.
+
+        :param script: the source code, already unmasked
+        :param data: true when the script works on the data files, see ``_run``
+        :return: what the model may know about the run, see ``_run``
+        :raises ToolError: if the script is not acceptable, the user denies or the sandbox is not available
+        """
+        # the interpreter reads the code from the command line, so no file is left behind
+        return self._run(
+            "python",
+            script,
+            lambda **options: run_sandboxed([sys.executable, "-c", script], self.root, **options),
+            data,
+        )
+
+    def _save_copy(self, file: Path) -> None:
+        """
+        Keep a copy of a file before it changes, so the user can undo.
+
+        :param file: the resolved file
+        :return: nothing
+        """
+        # without a hook there is nothing to keep
+        self.last_change = self.before_change(file) if self.before_change is not None else None
+
+    def _run(self, name: str, code: str, runner: Callable[..., SandboxResult], data: bool = False) -> str:
+        """
+        Confirm and run code in the sandbox, show the full output to the user and describe it to the model.
+
+        :param name: ``bash`` or ``python``
+        :param code: the command or the script, in clear text
+        :param runner: runs the code given ``denied_paths`` and, with structure-only files, ``write_allow``
+        :param data: whether the code works on the structure-only files. When it does not, those files cannot even be
+            opened, so what the code prints cannot hold their values and the model gets the output. Only the literal
+            value ``True`` counts, so a mistaken argument never opens the data
+        :return: the output of the run, or a description of it without any value when tables must not leave
+        :raises ToolError: if the code is empty or has a placeholder, the user denies, or the sandbox is not available
+        """
+        # unresolved placeholders would run as they are, and an empty command does nothing
+        self._reject_placeholders("run", code)
+        if not code.strip():
+            raise ToolError(f"empty {name} input")
+
+        # the user decides on the whole code, and is told when it may read the data files
+        guarded = self._guards_data()
+        works_on_data = guarded and data is True
+        preview = f"# works on your data files: its output stays on this computer\n{code}" if works_on_data else code
+        if not self.confirm("run", name, preview):
+            raise ToolError("user denied the command: nothing was run")
+
+        # without the data flag the structure-only files are closed to the code, like the level 1 ones; no code creates
+        # a level 1 file, such as a `.git` folder whose settings would make git run a command outside the sandbox
+        options: dict[str, Any] = {
+            "denied_paths": self._secret_paths(),
+            "write_deny": self._hidden_write_denials(),
+            "cancel": self.cancel,
+        }
+        if guarded and not works_on_data:
+            options["denied_paths"] = options["denied_paths"] + self._structure_paths()
+
+        # with the data flag the code may write only data files, so no value can land in a file the model reads; the
+        # originals are copied first, so the user can refuse what the code did to them
+        existing: set[str] = set()
+        snapshot: dict[str, bytes] = {}
+        if works_on_data:
+            snapshot = self._snapshot_data()
+            options["write_allow"] = self._data_write_filters() + [glob_filter(self.root, TEMP_WRITE_GLOB)]
+            options["write_deny"] = self._data_write_denials(set(snapshot))
+            existing = {entry["path"] for entry in classify_tree(self.rules, self.root) if not entry["is_dir"]}
+
+        # the protected paths are closed to the code in every case, and the filters win over the allowances
+        denials = self._protected_denials()
+        if denials:
+            options["write_deny"] = options.get("write_deny", []) + denials
+
+        # run it; without the sandbox nothing runs
+        try:
+            result = runner(**options)
+        except SandboxUnavailableError as error:
+            raise ToolError("the sandbox is not available on this computer: nothing was run") from error
+        except UnsafeWorkdirError as error:
+            raise ToolError(f"{error}: nothing was run") from error
+
+        # a stop request killed the command: nothing it printed is used
+        if result.cancelled:
+            raise ToolError("stopped by the user")
+
+        # temporary files left by the code are removed, then the user is shown what changed in the data
+        review = ""
+        if works_on_data:
+            self._remove_temp_leftovers(result, existing)
+            review = self._review_data_changes(snapshot)
+
+        # files the command created are the agent's own results: it may rewrite them, the user's originals stay read-only
+        self._agent_files |= {changed for changed in result.changed_files if changed not in existing}
+
+        # the user always sees the whole output, the model only what the level allows
+        if self.show_local is not None:
+            self.show_local(f"output of {name}", _full_output(result))
+
+        # a write to a file that is not data means the profile did not hold: report it and reveal nothing
+        stray = self._stray_writes(result) if works_on_data else []
+        if stray:
+            return self._describe_stray_writes(result, stray)
+        description = self._describe_run(result, works_on_data)
+        notes = self._refusal_notes(result, structure_closed=guarded and not works_on_data)
+        return "\n".join([description, *notes] + ([review] if review else []))
+
+    def _snapshot_data(self) -> dict[str, bytes]:
+        """
+        Copy the structure-only files in memory before code may change them.
+
+        :return: the bytes of each file, by path; files past ``MAX_SNAPSHOT_BYTES`` in total are left out
+        """
+        # the copies never leave the process; a file that does not fit stays read-only for the code
+        copies: dict[str, bytes] = {}
+        total = 0
+        for entry in classify_tree(self.rules, self.root):
+            if entry["is_dir"] or entry["level"] != Level.STRUCTURE:
+                continue
+            file = self.root / entry["path"]
+            size = file.stat().st_size
+            if total + size > MAX_SNAPSHOT_BYTES:
+                continue
+            copies[entry["path"]] = file.read_bytes()
+            total += size
+        return copies
+
+    def _remove_temp_leftovers(self, result: SandboxResult, existing: set[str]) -> None:
+        """
+        Delete the temporary files that the code created and left behind, so no value stays in a readable file.
+
+        :param result: the result of the run; its list of changed files loses the removed ones
+        :param existing: the files that existed before the run
+        :return: nothing
+        """
+        # only new files with the temporary suffix; anything else is judged by the usual checks
+        left = [name for name in result.changed_files if name.endswith(".tmp") and name not in existing]
+        for name in left:
+            (self.root / name).unlink(missing_ok=True)
+        result.changed_files = [name for name in result.changed_files if name not in left]
+
+    def _review_data_changes(self, snapshot: dict[str, bytes]) -> str:
+        """
+        Show the user what the code changed in the data files, and keep the copies so the user can undo it.
+
+        The user already allowed the code, so the change is not asked again.
+
+        :param snapshot: the copies taken before the run
+        :return: for the model, how many lines changed in each file; empty when nothing changed
+        """
+        # compare each original with its copy
+        changed = []
+        for name, before in snapshot.items():
+            file = self.root / name
+            after = file.read_bytes() if file.exists() else None
+            if after != before:
+                changed.append((name, before, after))
+        if not changed:
+            return ""
+
+        # the user sees the real lines, the model only the counts
+        diff_lines: list[str] = []
+        counts: list[str] = []
+        for name, before, after in changed:
+            lines, removed, added = _data_diff(name, before, after)
+            diff_lines += lines
+            counts.append(f"{name}: " + ("deleted" if after is None else f"{removed} lines removed, {added} added"))
+        if len(diff_lines) > MAX_DATA_DIFF_LINES:
+            diff_lines = diff_lines[:MAX_DATA_DIFF_LINES] + [f"... {len(diff_lines) - MAX_DATA_DIFF_LINES} more lines"]
+        if self.show_local is not None:
+            self.show_local("changes to the data files", "\n".join(diff_lines))
+
+        # the copies of the changed files let the user undo the whole run
+        if self.keep_copies is not None:
+            self.last_change = self.keep_copies({self.root / name: before for name, before, _ in changed})
+        return "\n".join(["data files changed:", *counts, "the user sees the changed lines and can undo them"])
+
+    def _data_write_filters(self) -> list[str]:
+        """
+        Build the sandbox filters of the files that a command may write with structure-only files: data files only.
+
+        Level 1 paths are never allowed, because they are denied after the allowances. A glob that cannot be written
+        as a filter is left out, which only makes the restriction stricter.
+
+        :return: the SBPL filters, from the default data formats and the paths the user assigned to level 2
+        """
+        # one filter per data glob, skipping the ones that cannot be expressed
+        filters = [glob_filter(self.root, glob, anchored) for glob, anchored in data_write_globs(self.rules)]
+        return [item for item in filters if item is not None]
+
+    def _hidden_write_denials(self) -> list[str]:
+        """
+        Build the sandbox filters of the level 1 names, which no code may create or change, even when they do not exist.
+
+        Programs that run outside the sandbox read some of these files and act on them: ``git`` runs the commands named
+        in ``.git/config``, this program reads its rules from ``.ombria.toml``, and many tools load ``.env`` files.
+        The existing level 1 paths are denied in full anyway; these filters stop the code from creating them.
+
+        :return: the SBPL filters to deny: the default globs at any depth, and the user's level 1 globs from the root
+        """
+        # the default globs float as the classification applies them; a glob that cannot be written is left out
+        globs = [(glob, False) for glob in DEFAULT_SECRET_GLOBS]
+        globs += [(rule.glob, True) for rule in self.rules.path_rules if rule.level == Level.HIDDEN]
+        filters = [glob_filter(self.root, glob, anchored) for glob, anchored in globs]
+        return [item for item in filters if item is not None]
+
+    def _data_write_denials(self, open_originals: set[str] | frozenset[str] = frozenset()) -> list[str]:
+        """
+        Build the sandbox filters of the files that look like data but must not be written with structure-only files.
+
+        These are the files with a level 1 name (``*secret*``, ``.env*`` and the other default globs, even when they
+        do not exist yet), the existing files with a data format that the user assigned to another level, and the
+        structure-only files that the agent did not create itself. The filters come after the allowances, so they win.
+
+        :param open_originals: structure-only originals that the code may change, because a copy of them was taken
+        :return: the SBPL filters to deny
+        """
+        # the level 1 names, which no code may write
+        filters = self._hidden_write_denials()
+
+        # existing files that a data glob would allow but that the user moved to another level
+        data_globs = data_write_globs(self.rules)
+        for entry in classify_tree(self.rules, self.root):
+            parts = PurePosixPath(entry["path"]).parts
+            if entry["is_dir"] or entry["level"] == Level.HIDDEN:
+                continue
+
+            # a structure-only original is the user's: code may read it but never change or delete it
+            if entry["level"] == Level.STRUCTURE:
+                protected = entry["path"] not in self._agent_files and entry["path"] not in open_originals
+            else:
+                protected = any(match_depth(parts, glob, anchored) for glob, anchored in data_globs)
+            if protected:
+                filters.append(literal_filter(self.root / entry["path"]))
+        return [item for item in filters if item is not None]
+
+    def _stray_writes(self, result: SandboxResult) -> list[str]:
+        """
+        List the files a command changed that are not data files, when the folder has structure-only files.
+
+        :param result: the result of the sandbox
+        :return: the changed files that are not level 2, or nothing when the folder has no structure-only file
+        """
+        # without structure-only files any file may be written, with them only data files
+        if not self._guards_data():
+            return []
+        return [name for name in result.changed_files if self.rules.classify_path(name).level != Level.STRUCTURE]
+
+    def _describe_stray_writes(self, result: SandboxResult, stray: list[str]) -> str:
+        """
+        Describe a run that wrote non-data files with structure-only files, without its output or the content of the files.
+
+        :param result: the result of the sandbox
+        :param stray: the changed files that are not data
+        :return: the exit code and the number and names of the files; the user is told on this computer
+        """
+        # the user sees what happened, the model only how many files and their (masked) names
+        message = f"blocked/unexpected write to non-data files: {len(stray)} file(s)"
+        if self.show_local is not None:
+            self.show_local("blocked write", f"{message}: {', '.join(stray)}")
+        self.withheld[Level.STRUCTURE] += 1
+
+        # names of level 1 files are never listed, the other names go through the masker like any tool result
+        names = [name for name in stray if self.rules.classify_path(name).level != Level.HIDDEN]
+        return "\n".join(
+            [f"exit code: {result.exit_code}", message] + ([f"files: {', '.join(names)}"] if names else [])
+        )
+
+    def _refusal_notes(self, result: SandboxResult, structure_closed: bool) -> list[str]:
+        """
+        Explain to the model why the code could not open some files, when the output shows a refused access to them.
+
+        Without this the model only sees "Operation not permitted" and cannot tell a file the user hid from a
+        structure-only file that opens with the data flag.
+
+        :param result: the result of the sandbox
+        :param structure_closed: whether the structure-only files were closed to the code
+        :return: one note per kind of closed file found in the output, or nothing
+        """
+        # nothing to explain when no access was refused
+        output = f"{result.stdout}\n{result.stderr}"
+        if not REFUSED_ACCESS.search(output):
+            return []
+
+        # a closed path counts when the output names it, alone or as the folder of a file below it
+        def named(relative: str) -> bool:
+            return re.search(rf"(?<![\w.-]){re.escape(relative)}(?![\w.-])", output) is not None
+
+        # the structure-only files come first, as the model can open them; their names are already known
+        entries = classify_tree(self.rules, self.root)
+        notes = []
+        if structure_closed:
+            tables = [
+                entry["path"]
+                for entry in entries
+                if entry["level"] == Level.STRUCTURE and not entry["is_dir"] and named(entry["path"])
+            ]
+            if tables:
+                notes.append(STRUCTURE_REFUSAL_NOTE.format(names=", ".join(tables)))
+
+        # the hidden paths are never named back
+        if any(named(entry["path"]) for entry in entries if entry["level"] == Level.HIDDEN):
+            notes.append(HIDDEN_REFUSAL_NOTE)
+        return notes
+
+    def _structure_paths(self) -> list[Path]:
+        """
+        List the structure-only files of the working folder.
+
+        :return: their paths, to deny to the code that does not work on the data
+        """
+        # only files: the folders that hold them stay open
+        entries = classify_tree(self.rules, self.root)
+        return [self.root / e["path"] for e in entries if e["level"] == Level.STRUCTURE and not e["is_dir"]]
+
+    def _secret_paths(self) -> list[Path]:
+        """
+        List what a command must not touch: the level 1 paths of the working folder and the user's own folder.
+
+        :return: the paths to deny
+        """
+        # classify_tree lists a level 1 folder without entering it, which is what the sandbox needs
+        entries = classify_tree(self.rules, self.root)
+        return [self.root / entry["path"] for entry in entries if entry["level"] == Level.HIDDEN] + self.private
+
+    def _describe_run(self, result: SandboxResult, withhold: bool = False) -> str:
+        """
+        Describe a run for the model. When tables must not leave and the folder has one, no output is returned.
+
+        :param result: the result of the sandbox
+        :param withhold: whether the code worked on the structure-only files, so its output stays on this computer
+        :return: the output, or the exit code, a short error and a card of each table that changed
+        """
+        # classify after the run, so that a table created by the command counts
+        entries = [entry for entry in classify_tree(self.rules, self.root) if not entry["is_dir"]]
+        changed = [name for name in result.changed_files if _entry_level(entries, name) not in (None, Level.HIDDEN)]
+        status = [f"exit code: {result.exit_code}"] + (["timed out: yes"] if result.timed_out else [])
+
+        # below the database mode the output is a tool result like any other, masked by the gateway
+        if not withhold:
+            lines = status + [
+                f"{label}:\n{text}"
+                for label, text in (("stdout", result.stdout), ("stderr", result.stderr))
+                if text.strip()
+            ]
+            return "\n".join(lines + ([f"changed files: {', '.join(changed)}"] if changed else []))
+
+        # database mode: only the exit code, a shortened error and the structure of the tables produced
+        self.withheld[Level.STRUCTURE] += 1
+        lines = status + [
+            (
+                "output withheld: the user sees it on this computer, you never get it. Do not run code again to look at "
+                "values: answer from the structure you already have, or write a file with the result and stop. "
+                "To learn how a script is used, read its source."
+            )
+        ]
+        if result.stderr.strip():
+            lines.append(f"error: {shorten_error(result.stderr)}")
+        for name in changed:
+            lines.append(self._card_of_changed(name, _entry_level(entries, name)))
+        return "\n".join(lines)
+
+    def _card_of_changed(self, name: str, level: Level | None) -> str:
+        """
+        Describe a file that a command created or changed, without values.
+
+        :param name: the file, relative to the working folder
+        :param level: its level
+        :return: the structure card of a table, or just the name of any other file
+        """
+        # a level 2 file has a card; other files are named, and read later with the normal rules
+        if level != Level.STRUCTURE:
+            return f"changed file: {name}"
+        try:
+            return structure_card(self.root / name, name)
+        except ToolError as error:
+            return f"changed file: {name} ({error})"
+
+    @staticmethod
+    def _reject_placeholders(effect: str, *texts: str) -> None:
+        """
+        Refuse texts that still hold a placeholder the masker cannot resolve, because it would end up on disk as it is.
+
+        :param effect: what did not happen, for the message: ``written``, ``run``, ``changed`` or ``committed``
+        :param texts: the arguments to check
+        :return: nothing
+        :raises ToolError: if one of the texts has an unknown placeholder
+        """
+        # only the labels of the masker count, see ``UNRESOLVED_PLACEHOLDER``
+        for text in texts:
+            if UNRESOLVED_PLACEHOLDER.search(text):
+                raise ToolError(f"unknown placeholder in the arguments: nothing was {effect}, use only known ones")
+
+    def _reject_protected(self, file: Path) -> None:
+        """
+        Refuse to change a protected path.
+
+        :param file: the resolved path
+        :return: nothing
+        :raises ToolError: if the user protected the path in the project file
+        """
+        # the message names the path the model already knows and says nothing else
+        if self.rules.is_protected(file.relative_to(self.root)):
+            raise ToolError(f"protected by the user: {file.relative_to(self.root).as_posix()} cannot be changed")
+
+    def _protected_denials(self) -> list[str]:
+        """
+        Build the sandbox filters of the protected paths, so the code the model runs cannot change or delete them.
+
+        :return: the SBPL filters to deny, which also cover renaming and deleting
+        """
+        # the same globs and the same anchoring as ``Rules.is_protected``
+        filters = [glob_filter(self.root, glob, anchored=True) for glob in self.rules.protected]
+        return [item for item in filters if item is not None]
+
+    def _writable(self, path: str, *texts: str) -> Path:
+        """
+        Check that a path may be changed and that the texts to write are acceptable.
+
+        :param path: a path relative to the root
+        :param texts: the texts that would go to disk
+        :return: the resolved path, which may not exist yet
+        :raises ToolError: if the path is a binary format, level 1, protected or outside the root, is a table hidden from
+            the model, or a text is too long or still has a placeholder
+        """
+        # unresolved placeholders in the path or in the texts would end up on disk as they are
+        self._reject_placeholders("written", path, *texts)
+        for text in (path, *texts):
+            if len(text) > MAX_WRITE_CHARS:
+                raise ToolError(f"content too long: the limit is {MAX_WRITE_CHARS} characters")
+
+        # a binary format cannot be rewritten from text
+        if Path(path).suffix.lower() in BINARY_SUFFIXES:
+            raise ToolError(f"binary format: cannot edit {Path(path).suffix.lower()} files directly")
+
+        # level 1 and outside paths are refused; a file whose content the model does not see cannot be rewritten blind
+        file = self._resolve(path, must_exist=False)
+        self._reject_protected(file)
+        if self._level(file) == Level.STRUCTURE:
+            self.withheld[Level.STRUCTURE] += 1
+            raise ToolError(f"the content is not visible at this level: change {path} with a script")
+        return file
+
+    def _ask(self, action: str, file: Path, old: str, new: str) -> None:
+        """
+        Ask the user to confirm a change, showing a clear text diff that stays on this computer.
+
+        :param action: ``create``, ``overwrite`` or ``edit``
+        :param file: the resolved file
+        :param old: the current content, empty for a new file
+        :param new: the content after the change
+        :return: nothing
+        :raises ToolError: if the user denies
+        """
+        # build a short unified diff
+        name = str(file.relative_to(self.root))
+        diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "before", "after", lineterm="", n=2))
+        if len(diff) > MAX_PREVIEW_LINES:
+            diff = diff[:MAX_PREVIEW_LINES] + [f"... {len(diff) - MAX_PREVIEW_LINES} more lines"]
+
+        # the preview goes only to the callback, never to the model
+        if not self.confirm(action, name, "\n".join(diff)):
+            raise ToolError("user denied the change: nothing was written")
+
+    def _resolve(self, path: str, must_exist: bool = True) -> Path:
+        """
+        Resolve a path, following links, and make sure it stays inside the root.
+
+        :param path: a path relative to the root, or absolute
+        :param must_exist: whether the path must exist; False to resolve the target of a write
+        :return: the resolved path
+        :raises ToolError: if the path is outside the root, is level 1, or does not exist when it must
+        """
+        # resolve links and '..' before comparing with the root
+        resolved = (self.root / path).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ToolError(f"path outside the working directory: {path}")
+
+        # refuse paths that do not exist
+        if must_exist and not resolved.exists():
+            raise ToolError(f"no such file or directory: {path}")
+
+        # level 1 paths do not exist for the model
+        if self._level(resolved) == Level.HIDDEN:
+            self.withheld[Level.HIDDEN] += 1
+            raise ToolError(f"no such file or directory: {path}" if must_exist else f"cannot write to {path}")
+        return resolved
+
+    def _level(self, path: Path) -> Level:
+        """
+        Return the level of a path inside the root.
+
+        :param path: a path below the root
+        :return: its level
+        """
+        # the files of this program first, then by the name relative to the root
+        if self._is_private(path):
+            return Level.HIDDEN
+        return self.rules.classify_path(path.relative_to(self.root)).level
+
+    def _is_private(self, path: Path) -> bool:
+        """
+        Tell whether a path is the key or a file of this program, which the model never reads.
+
+        :param path: an absolute path, resolved or not
+        :return: True when it is one of ``private`` or inside one
+        """
+        # compare the path as given and as resolved, so a link into the folder of the key is caught too
+        candidates = {path.absolute(), path.resolve()}
+        return any(candidate.is_relative_to(private) for candidate in candidates for private in self.private)
+
+    def _files(self, start: Path) -> list[Path]:
+        """
+        List the files to search, skipping hidden folders, big files and links that leave the root.
+
+        :param start: a resolved file or directory
+        :return: the files in a stable order
+        """
+        # a single file is searched as it is
+        if start.is_file():
+            return [start] if self._searchable(start) else []
+
+        # walk the directory in order, without hidden folders and level 1 folders
+        files: list[Path] = []
+        for folder, subfolders, names in os.walk(start):
+            subfolders[:] = sorted(
+                name
+                for name in subfolders
+                if not name.startswith(".") and self._level(Path(folder) / name) != Level.HIDDEN
+            )
+            for name in sorted(names):
+                candidate = (Path(folder) / name).resolve()
+                if (
+                    candidate.is_relative_to(self.root)
+                    and candidate.is_file()
+                    and candidate.stat().st_size <= MAX_GREP_FILE_BYTES
+                    and self._searchable(candidate)
+                ):
+                    files.append(candidate)
+        return files
+
+    def _searchable(self, file: Path) -> bool:
+        """
+        Tell whether grep may look inside a file: not level 1, and not a table when tables must not leave.
+
+        :param file: a resolved file below the root
+        :return: True when it can be searched
+        """
+        # count the files that were skipped for protection
+        level = self._level(file)
+        hidden = level in (Level.HIDDEN, Level.STRUCTURE)
+        if hidden:
+            self.withheld[level] += 1
+        return not hidden
+
+    def _extract(self, file: Path, label: str) -> ExtractedDocument:
+        """
+        Extract a document, reusing the result while the file is unchanged.
+
+        :param file: the resolved file
+        :param label: the name to show in an error
+        :return: the extracted document
+        :raises ToolError: if the file cannot be read
+        """
+        # reuse the cached result when the modification time is the same
+        modified = file.stat().st_mtime_ns
+        cached = self._extracted.get(file)
+        if cached is not None and cached[0] == modified:
+            return cached[1]
+
+        # extract, turning a failure into a message that never has file content
+        try:
+            document = extract_text(file)
+        except ExtractionError as error:
+            raise ToolError(f"cannot read {label}: {error}") from error
+        self._extracted[file] = (modified, document)
+        return document
+
+    def _read_content(self, file: Path, label: str, with_header: bool = False, searchable_only: bool = False) -> str:
+        """
+        Read the text of a file: plain text as it is, documents and workbooks through the extractor.
+
+        :param file: the resolved file
+        :param label: the name to show in an error
+        :param with_header: whether to put a header with the format and the warnings before an extracted text
+        :param searchable_only: whether to refuse formats that are not searched (images and audio)
+        :return: the text
+        :raises ToolError: if the file is not text and cannot be extracted
+        """
+        # plain files and unknown binaries keep the text reader and its refusal
+        suffix = file.suffix.lower()
+        media = suffix in IMAGE_EXTENSIONS or suffix in AUDIO_EXTENSIONS
+        if media and searchable_only:
+            raise ToolError(f"not a text file: {label}")
+        if suffix not in (*DOCUMENT_SUFFIXES, *WORKBOOK_SUFFIXES) and not media:
+            return self._read_text(file, label)
+
+        # the text of a document, or the sheets of a workbook as csv rows
+        document = self._extract(file, label)
+        body = document.text
+        for sheet, rows in document.tables.items():
+            buffer = io.StringIO()
+            csv.writer(buffer, lineterminator="\n").writerows(rows)
+            body += f"## sheet: {sheet}\n{buffer.getvalue()}"
+
+        # add the format and the warnings when asked
+        if not with_header:
+            return body
+        return "\n".join([f"[{'; '.join([document.kind, *document.warnings])}]", body])
+
+    @staticmethod
+    def _read_text(file: Path, label: str) -> str:
+        """
+        Read a file as UTF-8 text.
+
+        :param file: the file to read
+        :param label: the name to show in the error message
+        :return: the text
+        :raises ToolError: if the file is not text
+        """
+        # binary content is refused with a clear message
+        try:
+            data = file.read_bytes()
+            if b"\0" in data:
+                raise UnicodeDecodeError("utf-8", b"", 0, 1, "binary")
+            return data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ToolError(f"not a text file: {label}") from error
+
+
+def parse_arguments(raw: str) -> dict[str, Any]:
+    """
+    Parse the JSON arguments of a tool call.
+
+    :param raw: the JSON text produced by the model
+    :return: the arguments, or an empty dictionary when they are not a valid JSON object
+    """
+    # accept only a JSON object
+    try:
+        parsed = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}

@@ -1,0 +1,6 @@
+/*
+ * The flow window: a page with the two lanes of flowview.css, on the frame grey, scrolling as a whole.
+ */
+
+body { min-height: 100vh; background: var(--bg-panel); }
+#flow { max-width: 1400px; margin: 0 auto; }

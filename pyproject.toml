@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ombria"
+version = "0.1.0"
+description = "A coding agent that masks sensitive data before it reaches the model provider"
+requires-python = ">=3.12"
+readme = "README.md"
+keywords = ["privacy", "pii", "masking", "llm", "agent", "openrouter", "openai-compatible", "ollama"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
+
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "presidio-analyzer>=2.2",
+    "spacy>=3.8",
+    "openai>=3.74.1",
+    "pypdf>=7.4.2",
+    "python-docx>=1.2.0",
+    "openpyxl>=3.1.5",
+    "xlrd>=2.0.2",
+    "pywebview>=5.0",
+    "pyobjc-framework-vision>=10 ; sys_platform == 'darwin'",
+    "mcp>=1.28,<2",
+]
+
+[project.urls]
+Repository = "https://github.com/deparser/ombria"
+Issues = "https://github.com/deparser/ombria/issues"
+
+[project.optional-dependencies]
+# the models that find names, places and organizations (Apache-2.0); fetch them once with ombria-models --download
+models = [
+    "transformers>=4.40",
+    "torch>=2.2,<2.10",
+    "gliner>=0.2.30",
+    "huggingface-hub>=0.24",
+    "sentencepiece>=0.2",
+    "protobuf>=4",
+]
+# local speech to text; the model is downloaded once by the user with python -m ombria.formats.audio --download
+audio = ["faster-whisper>=1.1"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "pytest>=9.0",
+    "ruff>=0.15",
+]
+
+[project.scripts]
+ombria = "ombria.frontends.cli:main"
+ombria-app = "ombria.frontends.desktop:main"
+ombria-models = "ombria.masking.detectors:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"ombria.app" = ["static/*", "static/vendor/**/*"]
+"ombria.agent" = ["connector_brief.md", "connector_recipes.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

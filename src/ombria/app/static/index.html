@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ombria</title>
+<!-- everything is local: no fonts, scripts or styles are loaded from the network -->
+<link rel="stylesheet" href="vendor/@xterm/xterm/css/xterm.css">
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="flowview.css">
+<link rel="icon" href="logo.svg">
+<!-- import map: written by scripts/vendor_web.py -->
+<script type="importmap">
+{
+  "imports": {
+    "@codemirror/autocomplete": "./vendor/@codemirror/autocomplete/dist/index.js",
+    "@codemirror/commands": "./vendor/@codemirror/commands/dist/index.js",
+    "@codemirror/lang-css": "./vendor/@codemirror/lang-css/dist/index.js",
+    "@codemirror/lang-html": "./vendor/@codemirror/lang-html/dist/index.js",
+    "@codemirror/lang-javascript": "./vendor/@codemirror/lang-javascript/dist/index.js",
+    "@codemirror/lang-json": "./vendor/@codemirror/lang-json/dist/index.js",
+    "@codemirror/lang-markdown": "./vendor/@codemirror/lang-markdown/dist/index.js",
+    "@codemirror/lang-python": "./vendor/@codemirror/lang-python/dist/index.js",
+    "@codemirror/language": "./vendor/@codemirror/language/dist/index.js",
+    "@codemirror/lint": "./vendor/@codemirror/lint/dist/index.js",
+    "@codemirror/search": "./vendor/@codemirror/search/dist/index.js",
+    "@codemirror/state": "./vendor/@codemirror/state/dist/index.js",
+    "@codemirror/streamparser": "./vendor/@codemirror/streamparser/dist/index.js",
+    "@codemirror/view": "./vendor/@codemirror/view/dist/index.js",
+    "@lezer/common": "./vendor/@lezer/common/dist/index.js",
+    "@lezer/css": "./vendor/@lezer/css/dist/index.js",
+    "@lezer/highlight": "./vendor/@lezer/highlight/dist/index.js",
+    "@lezer/html": "./vendor/@lezer/html/dist/index.js",
+    "@lezer/javascript": "./vendor/@lezer/javascript/dist/index.js",
+    "@lezer/json": "./vendor/@lezer/json/dist/index.js",
+    "@lezer/lr": "./vendor/@lezer/lr/dist/index.js",
+    "@lezer/markdown": "./vendor/@lezer/markdown/dist/index.js",
+    "@lezer/python": "./vendor/@lezer/python/dist/index.js",
+    "@marijn/find-cluster-break": "./vendor/@marijn/find-cluster-break/src/index.js",
+    "@xterm/addon-fit": "./vendor/@xterm/addon-fit/lib/addon-fit.mjs",
+    "@xterm/xterm": "./vendor/@xterm/xterm/lib/xterm.mjs",
+    "crelt": "./vendor/crelt/index.js",
+    "style-mod": "./vendor/style-mod/src/style-mod.js",
+    "w3c-keyname": "./vendor/w3c-keyname/index.js"
+  }
+}
+</script>
+<!-- end of import map -->
+</head>
+<body>
+<div id="app">
+
+  <!-- menu bar: the actions of the window, grouped as in a code editor -->
+  <nav id="menubar" aria-label="Menu">
+    <button type="button" class="menu-btn" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+    <button type="button" class="menu-btn" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+    <button type="button" class="menu-btn" data-menu="settings" aria-haspopup="menu" aria-expanded="false">Settings</button>
+    <button type="button" class="menu-btn" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
+  </nav>
+
+  <div id="main">
+
+    <!-- icon strip -->
+    <nav id="strip" aria-label="Tool windows">
+      <button type="button" id="btn-explorer" class="strip-btn" aria-pressed="true" aria-label="Explorer" title="Explorer&#10;The project files, each with the level that decides what the model sees.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"></path></svg>
+      </button>
+      <button type="button" id="btn-git" class="strip-btn" aria-pressed="false" aria-label="Source control" title="Source control&#10;Version control of this folder: changes, commits and branches.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="8" r="2"></circle><path d="M6 7v10M18 10c0 4-6 3-12 7"></path></svg>
+        <span id="git-badge" class="strip-badge" aria-label="changed files" hidden></span>
+      </button>
+      <button type="button" id="btn-search" class="strip-btn" aria-pressed="false" aria-label="Search" title="Search&#10;Find text in the project files.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="11" cy="11" r="6"></circle><path d="M16 16l5 5"></path></svg>
+      </button>
+      <button type="button" id="btn-chats" class="strip-btn" aria-pressed="false" aria-label="Saved chats" title="Saved chats&#10;Past conversations: open one in a tab of its own.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 5h16v11H10l-5 4v-4H4z"></path><path d="M8 9h8M8 12h5"></path></svg>
+      </button>
+      <!-- below: the terminal view, then the two windows that open over the work -->
+      <button type="button" id="btn-term-strip" class="strip-btn bottom" aria-label="Toggle terminal" title="Terminal&#10;A shell on this computer, outside the sandbox. Its text is never sent to the model." aria-pressed="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="M7 10l3 2-3 2M12 15h5"></path></svg>
+      </button>
+      <button type="button" id="btn-flow" class="strip-btn" aria-label="Flow: what the model sees" title="Flow&#10;What stays on this computer and what the model receives, live, in its own window.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="6" height="5" rx="1"></rect><rect x="15" y="15" width="6" height="5" rx="1"></rect><path d="M9 6.5h4a2 2 0 0 1 2 2V15"></path><path d="M13 13l2 2 2-2"></path></svg>
+      </button>
+      <button type="button" id="btn-settings" class="strip-btn" aria-label="Model settings" title="Settings&#10;The provider, the model and how it reasons.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"></path></svg>
+      </button>
+    </nav>
+
+    <!-- explorer: the tree with the level of each file, and the data level setter -->
+    <aside id="explorer" aria-label="Project files">
+      <h2 id="explorer-title" class="panel-title">Project</h2>
+      <div id="tree" role="tree" tabindex="0" aria-label="Project files"></div>
+      <div id="git-panel" hidden></div>
+      <div id="search-panel" hidden></div>
+      <div id="chats-panel" hidden>
+        <div id="chats-bar">
+          <div class="chats-top">
+            <input id="chats-search" class="field-input" type="search" placeholder="Search the saved chats" aria-label="Search the saved chats" autocomplete="off">
+            <button type="button" id="btn-chats-new" class="icon-btn new-chat" data-icon="plus" aria-label="New chat" title="New chat&#10;An empty chat in a tab of its own."></button>
+          </div>
+          <label><input type="checkbox" id="chats-archived"> Show archived</label>
+        </div>
+        <div id="chats-list"></div>
+      </div>
+      <div id="level-setter">
+        <h2 class="panel-title small">Data level</h2>
+        <div id="sel-name" class="sel-name">Nothing selected</div>
+        <div id="sel-source" class="hint"></div>
+        <div id="level-opts" role="group" aria-label="Data level of the selection"></div>
+        <div id="sel-meaning" class="hint"></div>
+      </div>
+    </aside>
+
+    <div id="sash-explorer" class="sash v" role="separator" aria-orientation="vertical" aria-label="Resize the explorer"></div>
+
+    <!-- the workbench: groups of tabs, arranged as the user wants; app.js draws the tree in #workbench -->
+    <section id="center" aria-label="Workbench">
+      <div id="workbench"></div>
+
+      <!-- one group: its tab strip and its body; app.js clones it for each group -->
+      <template id="group-template">
+        <section class="editor-group">
+          <div class="group-head">
+            <div class="group-tabs" role="tablist"></div>
+            <div class="group-actions">
+              <button type="button" class="icon-btn act-split" data-icon="split" title="Split right&#10;Move the shown tab into a new group on the right." aria-label="Split right"></button>
+              <button type="button" class="icon-btn act-max" data-icon="max restore" title="Maximize group (double-click a tab)" aria-label="Maximize group" aria-pressed="false"></button>
+            </div>
+          </div>
+          <div class="group-body">
+            <div class="file-part">
+              <div class="file-bar">
+                <span class="crumbs"></span>
+                <button type="button" class="btn-view" aria-pressed="false" title="As the model sees it&#10;Shows the text of this file after masking, exactly as it would leave this computer.">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg><span class="btn-label">As the model sees it</span>
+                </button>
+              </div>
+              <div class="banner">
+                <span class="banner-chip"></span>
+                <span class="banner-text"></span>
+                <span class="banner-mode"></span>
+              </div>
+              <div class="view-legend" hidden></div>
+              <div class="code">
+                <div class="editor" aria-label="File content"></div>
+                <div class="model-view" aria-label="What the model receives" hidden></div>
+              </div>
+            </div>
+            <div class="view-part" hidden></div>
+            <div class="group-empty">
+              <svg class="empty-mark" width="88" height="88" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="0.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.500l5.500 2v4.200c0 3-2.300 5.300-5.500 6.800-3.200-1.500-5.500-3.800-5.500-6.800V3.500z"></path><circle cx="8" cy="7" r="1.500"></circle><path d="M8 8.500V11"></path></svg>
+              <p>Select a file in the project tree to open it.</p>
+              <button class="ghost-btn empty-start" type="button">Get started: classify your files</button>
+              <p class="hint">Or drag a tab here: a file, the chat, a terminal or the model runs. Closed views come back from the View menu.</p>
+              <dl class="keys">
+                <div><dt>Command palette</dt><dd><kbd>Ctrl/⌘</kbd><kbd>Shift</kbd><kbd>P</kbd></dd></div>
+                <div><dt>New chat</dt><dd><kbd>Ctrl/⌘</kbd><kbd>N</kbd></dd></div>
+                <div><dt>Terminal</dt><dd><kbd>Ctrl/⌘</kbd><kbd>`</kbd></dd></div>
+                <div><dt>Maximize group</dt><dd><kbd>Ctrl/⌘</kbd><kbd>Shift</kbd><kbd>M</kbd></dd></div>
+              </dl>
+            </div>
+          </div>
+        </section>
+      </template>
+    </section>
+
+    <!-- the views wait here until a group shows them; they stay on the page, hidden -->
+    <div id="view-store" hidden>
+
+      <!-- the chat view: the first chat, whose pane app.js puts here; every other chat is a tab of its own -->
+      <section id="view-chat" class="view" aria-label="Chat"></section>
+
+      <!-- the message box and the working line: they move into the live chat -->
+      <div id="dock-footer">
+        <!-- the actions allowed without asking, with a way to take them back -->
+        <div id="protection" role="status" aria-label="What the model may do without asking" hidden>
+          <button type="button" id="st-auto" class="auto-pill" title="Click to ask before running code or changing files again"></button>
+        </div>
+        <div id="working" role="status" aria-live="polite" hidden></div>
+        <div id="composer">
+          <!-- the commands that match what is typed after a slash, shown above the box -->
+          <div id="cmd-suggest" role="listbox" aria-label="Commands" hidden></div>
+          <label for="prompt" class="sr-only">Message</label>
+          <textarea id="prompt" aria-controls="cmd-suggest" aria-autocomplete="list" placeholder="Ask about your files… (/ for commands)"></textarea>
+          <div id="composer-row">
+            <label for="mode-select" class="sr-only">What the model may do without asking</label>
+            <select id="mode-select" title="What the model may do without asking">
+              <option value="ask">Ask before changes</option>
+              <option value="edits">Auto-edit files</option>
+              <option value="auto">Auto-allow all</option>
+              <option value="readonly">Read-only</option>
+            </select>
+            <button type="button" id="btn-send" class="primary-btn" title="Send&#10;Sends the message with each file at its level. Enter also sends.">Send</button>
+            <button type="button" id="btn-stop" class="danger-btn" hidden title="Stop&#10;Ends the current answer. Nothing more is sent.">Stop</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- what crossed the edge of this computer in the live chat, in order: it moves into the Detail tab of that chat -->
+      <div id="sent-pane">
+        <!-- flowview.js draws the two lanes here -->
+        <div id="sent-lanes"></div>
+        <div id="sent-foot">
+          <div id="sent-footer"></div>
+          <div id="sent-counts" role="group" aria-label="Values protected in this session" hidden></div>
+        </div>
+      </div>
+
+      <!-- the terminal panel: the active terminal is shown in it, and a list at its right names all of them -->
+      <div id="terminal-panel" class="terminal-panel">
+        <div class="term-main">
+          <div id="term-host" class="term-host"></div>
+          <div id="term-empty" class="empty-note" hidden>No terminal open. Press + to start one.</div>
+        </div>
+        <aside class="term-list" aria-label="Terminals">
+          <div class="term-list-head">
+            <button id="btn-term-new" class="icon-btn" type="button" data-icon="plus" aria-label="New terminal" title="New terminal&#10;A new shell, listed here."></button>
+          </div>
+          <ul id="term-list" class="term-items" role="listbox" aria-label="Terminals"></ul>
+        </aside>
+      </div>
+      <template id="terminal-template">
+        <div class="term-pane"><div class="term" aria-label="Terminal"></div></div>
+      </template>
+
+      <div id="runs-pane" class="runs-pane"></div>
+
+      <!-- the walkthrough that guides the classification of the files; walkthrough.js draws it -->
+      <div id="welcome-pane" class="welcome-pane"></div>
+
+      <!-- a chat pane: its bar (the conversation, the detail of what was sent), its log and the starters of an empty
+           chat; app.js clones it for each chat -->
+      <template id="chat-template">
+        <section class="chat-pane">
+          <div class="chat-bar" role="tablist" aria-label="Chat views">
+            <button class="sub-tab active" type="button" role="tab" aria-selected="true" data-sub="chat" title="Conversation&#10;The messages of this chat.">Conversation</button>
+            <button class="sub-tab" type="button" role="tab" aria-selected="false" data-sub="detail" tabindex="-1" title="Detail&#10;The exact messages that left this computer, with placeholders instead of private values.">Detail</button>
+            <div class="level-counts" role="group" aria-label="Files per level"></div>
+            <button type="button" class="icon-btn new-chat" data-icon="plus" aria-label="New chat" title="New chat"></button>
+          </div>
+          <div class="chat-talk" role="tabpanel">
+            <div class="chat-log" role="log" aria-label="Conversation"></div>
+            <div class="chat-empty">
+              <p class="lead">Ask about your files. The model only sees what each file's level allows.</p>
+              <p class="hint">Level 1 is never sent, 2 sends the structure only, 3 masks the names and secrets it finds, 4 is sent as is.</p>
+              <div class="starters" role="group" aria-label="Example questions">
+                <button class="starter" type="button">Give me an overview of this project</button>
+                <button class="starter" type="button">Which files are hidden from you?</button>
+                <button class="starter" type="button">What changed most recently?</button>
+              </div>
+            </div>
+            <!-- the message box comes here while this chat is the live one -->
+            <div class="chat-composer"></div>
+          </div>
+          <div class="chat-detail" role="tabpanel" hidden>
+            <!-- the detail of the live chat comes here; another chat shows this note -->
+            <div class="empty-note">The detail shows the chat in use. Switch to this chat to see what it sent.</div>
+          </div>
+        </section>
+      </template>
+    </div>
+  </div>
+
+  <!-- settings, in tabs: the provider and the model, what stays private, and the connectors -->
+  <div id="settings" class="overlay" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="sheet-head">
+        <h2 id="settings-title" class="sheet-title">Settings</h2>
+        <button type="button" id="settings-close" class="icon-btn" data-icon="close" aria-label="Close"></button>
+      </div>
+      <!-- three tabs: the model and its key, what stays private, and the connectors of the user -->
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings">
+        <button id="settings-tab-model" class="sub-tab active" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-model" data-pane="model">Model</button>
+        <button id="settings-tab-privacy" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-privacy" data-pane="privacy" tabindex="-1">Privacy</button>
+        <button id="settings-tab-connectors" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-connectors" data-pane="connectors" tabindex="-1">Connectors</button>
+      </div>
+      <div class="sheet-body">
+        <div id="settings-pane-model" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-model">
+          <!-- the service the model runs on; the host requests go to is always shown -->
+          <section class="key-box" aria-labelledby="provider-title">
+            <h3 id="provider-title" class="panel-title small">Provider</h3>
+            <div class="key-row">
+              <label for="set-provider" class="sr-only">Provider</label>
+              <select id="set-provider" class="field-input"></select>
+              <button id="provider-test" class="ghost-btn" type="button">Test connection</button>
+              <button id="provider-remove" class="ghost-btn" type="button" hidden>Remove provider</button>
+            </div>
+            <div id="provider-host" class="hint" role="status"></div>
+            <div id="provider-add" class="key-row" hidden>
+              <label for="new-provider-name" class="sr-only">Name of the provider</label>
+              <input id="new-provider-name" class="field-input" spellcheck="false" autocomplete="off" placeholder="Name, for example Work gateway">
+              <label for="new-provider-url" class="sr-only">Address of its OpenAI-compatible API</label>
+              <input id="new-provider-url" class="field-input" spellcheck="false" autocomplete="off" placeholder="https://…/v1, or http://localhost:…/v1">
+              <button id="provider-add-save" class="primary-btn" type="button">Add</button>
+            </div>
+            <label id="provider-confirm-row" class="field check" hidden><input id="provider-confirm" type="checkbox">
+              <span id="provider-confirm-text"></span></label>
+          </section>
+          <!-- the key is typed here and goes to Python, which saves it; the window never gets it back -->
+          <section class="key-box" aria-labelledby="key-title">
+            <h3 id="key-title" class="panel-title small">API key</h3>
+            <div id="key-status" class="hint" role="status"></div>
+            <div class="key-row">
+              <label for="set-key" class="sr-only">API key</label>
+              <input id="set-key" class="field-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the key">
+              <button id="key-save" class="primary-btn" type="button">Save key</button>
+              <button id="key-remove" class="ghost-btn" type="button">Remove</button>
+            </div>
+            <div id="key-note" class="hint"></div>
+          </section>
+          <label class="field"><span>Model</span>
+            <input id="set-model" class="field-input" spellcheck="false" autocomplete="off" aria-describedby="model-note">
+          </label>
+          <div class="model-tools">
+            <label for="model-search" class="sr-only">Search models</label>
+            <input id="model-search" class="field-input" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off">
+            <button type="button" id="model-refresh" class="ghost-btn">Refresh</button>
+          </div>
+          <div id="model-list" role="listbox" aria-label="Models of the provider"></div>
+          <div id="model-note" class="hint">Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.</div>
+          <div class="field-grid">
+            <label id="effort-field" class="field"><span>Reasoning effort</span><select id="set-effort" class="field-input"></select></label>
+            <label id="sort-field" class="field"><span>Provider choice</span><select id="set-sort" class="field-input"></select></label>
+            <label class="field"><span>Temperature</span>
+              <input id="set-temperature" class="field-input" type="number" step="0.1" min="0" max="2" placeholder="model default"></label>
+            <label class="field"><span>Max answer tokens</span>
+              <input id="set-max-tokens" class="field-input" type="number" step="1" min="256" placeholder="model default"></label>
+            <label class="field"><span>Steps per message (tools)</span>
+              <input id="set-iterations" class="field-input" type="number" step="1" min="1" max="50"></label>
+            <label class="field"><span>Summarize the chat after (tokens)</span>
+              <input id="set-compact" class="field-input" type="number" step="1000" min="10000" max="1000000"></label>
+            <div class="hint">When a conversation grows past this size, the older messages become a summary. A model that takes less is summarized sooner.</div>
+          </div>
+        </div>
+        <div id="settings-pane-privacy" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-privacy" hidden>
+          <!-- on OpenRouter, what Ombria asks on every request and what only the account decides; elsewhere, what can be said -->
+          <section class="privacy-box" aria-labelledby="privacy-title">
+            <h3 id="privacy-title" class="panel-title small">Privacy</h3>
+            <p id="privacy-other" class="hint" hidden></p>
+            <div id="privacy-openrouter" class="privacy-box-body">
+            <p class="hint"><strong>Asked by Ombria on every request</strong>, not editable: <span id="privacy-lines"></span>.</p>
+            <p class="hint">That list also holds endpoints with <em>safety retention</em> (Google, OpenAI, Azure): the provider may keep prompts that its safety filters flag. OpenRouter excludes them only where your account requires zero data retention.</p>
+            <p class="hint"><strong>Set in your OpenRouter account</strong>, read with your key:</p>
+            <ul id="account-lines" class="account-lines hint" aria-live="polite"></ul>
+            <p class="hint">OpenRouter says it keeps prompts only if you choose so in your account, apart from the exceptions in its policies; the key does not report that choice. Ombria cannot change any of these: see openrouter.ai/settings/privacy.</p>
+            </div>
+          </section>
+          <section class="key-box" aria-labelledby="memory-title">
+            <h3 id="memory-title" class="panel-title small">On this computer</h3>
+            <label class="field check"><input id="set-cache" type="checkbox">
+              <span>Remember the masking analysis between sessions</span></label>
+            <div class="hint hint-row">Keeps only where values are and what kind they are, never the text, in the .ombria folder of this computer under a key that never leaves it.
+              <button id="btn-forget" type="button" class="ghost-btn">Forget what is kept</button></div>
+          </section>
+        </div>
+        <div id="settings-pane-connectors" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-connectors" hidden>
+          <!-- the guide comes first and stays open while there is no connector: the user must know what one is before adding it -->
+          <details id="connector-guide" class="connector-guide">
+            <summary>How connectors work</summary>
+            <div class="connector-guide-body">
+              <p><strong>What they are.</strong> The model cannot reach the network or your other folders: its code runs in a sandbox. A connector is a small program on this computer that gives it a few fixed actions, such as reading a calendar or syncing a watch. Ombria starts it <em>outside</em> the sandbox, with your rights, so it is as safe as the program you add.</p>
+              <p><strong>Where they apply.</strong> The list is yours, not the project's: it is saved in your user folder, where the model cannot change it. Each connector is offered only in the projects it is made for. Those of other projects are listed apart, and do nothing here.</p>
+              <p><strong>What the model sees.</strong> What a connector returns is masked, like a file at level 3. "In clear" masks only the secrets: choose it only for answers that hold nothing private. Actions that only read run at once; any other action waits for your confirmation.</p>
+              <p><strong>Make one in three steps.</strong></p>
+              <ol>
+                <li><em>New from the safe skeleton…</em> creates <code>scripts/NAME_mcp.py</code>, protected: the model can read it but never change it.</li>
+                <li>Write its actions, or have a model write them: <button id="connector-brief" type="button" class="ghost-btn">Copy the brief for a model</button> and paste it with what the connector must do. Read what it wrote before going on.</li>
+                <li>Choose the script below, <em>Try it</em>, read the command and the actions, then <em>Add…</em>.</li>
+              </ol>
+              <p><strong>A safe connector</strong> has fixed actions; checks every argument (dates, numbers, values from a list, never a command, a path or an address); returns only what the action is for; marks every action that changes something, so you confirm it; and uses the narrowest permission of its service, read-only for mail.</p>
+              <p><strong>"Check" lines</strong> point at what to look at: a connector offered in every project, a script the model could change, an action that takes a command, a path or a URL as free text, and what Ombria finds in the code of a Python script: a shell, code built while it runs, files written or deleted, a key in the code, a <code>print</code>.</p>
+              <p><strong>Test before adding.</strong> After <em>Try it</em>, each action has a <em>Test</em> button: type its arguments and see its answer, which only you see. An action that changes something asks before it runs.</p>
+              <p><strong>Keys and packages.</strong> A key goes in a file next to the script with a name Ombria hides from the model, such as <code>service.key</code>, never in the code. Packages go in <code>scripts/.venv</code>: Ombria starts the script with it and protects that folder too.</p>
+              <p><strong>Programs made by others</strong> (a mail server, for example) are added by hand to the file named at the bottom, with <code>blocked</code> for the actions you do not want and <code>folders</code> for the projects that need them.</p>
+              <p><button id="connector-recipes" type="button" class="ghost-btn">Recipes: calendar, mail, files, devices…</button></p>
+            </div>
+          </details>
+          <!-- the MCP servers of the user, in ~/.ombria/mcp.json: changed only by the user, here or by hand, never by the model -->
+          <section class="key-box" aria-labelledby="connectors-title">
+            <h3 id="connectors-title" class="panel-title small">In this project</h3>
+            <p class="hint">Changes here apply at once, also to the open chat; Save is not needed.</p>
+            <ul id="connectors-list" class="connector-list" aria-live="polite"></ul>
+            <h4 id="connectors-other-title" class="panel-title small" hidden>Other projects</h4>
+            <ul id="connectors-other" class="connector-list" aria-labelledby="connectors-other-title" hidden></ul>
+            <h4 class="panel-title small">Add a script of this project</h4>
+            <div class="key-row">
+              <label for="connector-script" class="sr-only">A script of this project</label>
+              <select id="connector-script" class="field-input"></select>
+              <button id="connector-try" class="ghost-btn" type="button">Try it</button>
+              <button id="connector-new" class="ghost-btn" type="button">New from the safe skeleton…</button>
+            </div>
+            <div id="connector-trial" class="connector-trial" hidden></div>
+            <p id="connectors-note" class="hint"></p>
+          </section>
+        </div>
+        <div id="settings-error" class="error-note" role="alert" hidden></div>
+      </div>
+      <div class="sheet-foot">
+        <button type="button" id="settings-cancel" class="ghost-btn">Cancel</button>
+        <button type="button" id="settings-save" class="primary-btn">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- command palette: every action of the window, filtered as you type -->
+  <div id="palette" class="overlay" hidden>
+    <div class="sheet palette-sheet" role="dialog" aria-modal="true" aria-label="Command palette">
+      <input id="palette-input" class="field-input" aria-label="Command" placeholder="Type a command…" spellcheck="false" autocomplete="off">
+      <div id="palette-list" role="listbox" aria-label="Commands"></div>
+    </div>
+  </div>
+
+  <!-- a message about an action that failed, always on screen for a few seconds; the same text is kept in the chat log -->
+  <div id="notice" role="alert" hidden>
+    <span id="notice-text"></span>
+    <button id="notice-close" class="icon-btn" type="button" data-icon="close" aria-label="Dismiss the message"></button>
+  </div>
+
+  <footer id="status">
+    <button type="button" id="st-branch" class="st-btn" hidden title="Git branch&#10;Click to switch branch or create one."></button>
+    <span id="st-analysis" class="progress" hidden title="Masking&#10;Finding names, IBANs and secrets before anything is sent."><span class="fill"></span><span class="label"></span></span>
+    <span id="context-used" class="right"></span>
+    <span id="st-model" title="Model&#10;The model that answers. Change it in Settings."></span>
+  </footer>
+</div>
+<script type="module" src="tooltip.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

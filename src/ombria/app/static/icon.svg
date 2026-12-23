@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Ombria: a light circle and its shadow, on the tile of a macOS app icon -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2d34"/>
+      <stop offset="1" stop-color="#18191c"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <circle cx="568" cy="580" r="236" fill="#6c6f7a"/>
+  <circle cx="456" cy="444" r="236" fill="#f3f4f6"/>
+</svg>

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ombria</title>
+<!-- everything is local: no fonts, scripts or styles are loaded from the network -->
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="start.css">
+<link rel="icon" href="logo.svg">
+</head>
+<body>
+<main class="start" aria-labelledby="start-title">
+  <header class="start-head">
+    <h1 id="start-title"><img class="start-logo" src="logo.svg" alt="" width="40" height="40">Ombria</h1>
+    <p class="start-lead">Work on your files with an AI model. Names, codes and secrets are looked for and masked on this
+      computer before anything is sent.</p>
+  </header>
+  <section class="start-open">
+    <p class="hint">No folder is open. Choose one to start: each file keeps the level you gave it.</p>
+    <button id="open" type="button" class="primary-btn btn-large">Open folder…</button>
+    <p id="message" class="start-error" role="alert"></p>
+  </section>
+  <section id="recent-box" class="start-recent" aria-labelledby="recent-title" hidden>
+    <h2 id="recent-title">Recent</h2>
+    <ul id="recent"></ul>
+  </section>
+</main>
+<script src="start.js"></script>
+</body>
+</html>

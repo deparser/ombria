@@ -1,0 +1,27 @@
+# Levels of this demo. A more specific path is an exception to a broader path.
+
+[paths]
+level1 = [
+    "2_Management/inventory/**",
+    "4_Health/family_doctor/**",
+    "1_Inbox/diary/*.md",
+    "lifecontext.md",
+]
+
+level3 = [
+    "CONTEXT.md",
+    "VISION.md",
+    "2_Management/spending/*.csv",
+    "4_Health/general_health.md",
+    "4_Health/gen_health_insurance.md",
+    "5_Leisure/trips/*.md",
+]
+
+level4 = ["3_Projects/ideas.csv", "scripts/**"]
+
+level2 = ["5_Leisure/trips/lisbon_2027.md"]
+
+# The model reads the scripts but cannot change them, not even with the code it runs: the agenda server runs outside
+# the sandbox, so a script that the model could rewrite would run with the rights of the user.
+[protected]
+paths = ["scripts/**"]

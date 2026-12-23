@@ -1,0 +1,122 @@
+/*
+ * The two lanes of a conversation, shared by the flow window and the Detail tab of a chat (flowview.js draws them).
+ * This computer on the left, the model on the right, and in the middle the edge of the computer: a dashed line that
+ * every message crosses as an arrow, labelled with what Ombria did. Narrower than 560px, the lanes stack.
+ */
+
+.lanes { container-type: inline-size; display: flex; flex-direction: column; min-width: 0; }
+.lanes-head, .lane-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 240px) minmax(0, 1fr); column-gap: var(--space-sm);
+}
+
+/* the titles of the lanes stay in sight while the steps scroll; a dot gives each side its color */
+.lanes-head {
+  position: sticky; top: 0; z-index: 2; padding: var(--space-sm) var(--space-md);
+  background: var(--bg-panel); border-bottom: var(--line);
+}
+.lane-name { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.lane-name b {
+  display: flex; align-items: center; gap: var(--space-xs);
+  font-size: var(--fs-label); font-weight: var(--fw-semibold); letter-spacing: var(--tracking-label); text-transform: uppercase;
+  color: var(--text-bright);
+}
+.lane-name span { font-size: var(--fs-meta); color: var(--text-dim); }
+.lane-name.here b::before, .lane-name.model b::after { content: ''; width: 7px; height: 7px; border-radius: 50%; }
+.lane-name.here b::before { background: var(--lv4); }
+.lane-name.model { align-items: flex-end; text-align: right; }
+.lane-name.model b { color: var(--accent); }
+.lane-name.model b::after { background: var(--accent); }
+.lane-name.middle { align-items: center; justify-content: center; }
+.lane-name.middle b { color: var(--text-soft); }
+
+/* the steps; the dashed line down the middle is the edge of this computer */
+.lanes-body { position: relative; display: flex; flex-direction: column; gap: var(--space-md); padding: var(--space-md); }
+.lanes-body::before {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1px dashed var(--border-strong); pointer-events: none;
+}
+.lanes-empty { position: relative; z-index: 1; margin: var(--space-xl) auto; padding: var(--space-sm) var(--space-md); background: var(--bg-panel); color: var(--text-dim); text-align: center; }
+
+/* the time of each message of the user opens a new exchange */
+.lane-time { position: relative; z-index: 1; display: flex; justify-content: center; margin-top: var(--space-sm); }
+.lane-time:first-child { margin-top: 0; }
+.lane-time span {
+  padding: 1px var(--space-sm); border: var(--line); border-radius: var(--radius-pill); background: var(--bg-panel);
+  font-size: var(--fs-label); font-variant-numeric: tabular-nums; color: var(--text-soft);
+}
+.lane-break {
+  position: relative; z-index: 1; padding: var(--space-xs) var(--space-md); border: var(--line); border-radius: var(--radius-md);
+  background: var(--bg-panel); font-size: var(--fs-meta); line-height: var(--lh-body); color: var(--text-dim); text-align: center;
+}
+
+/* a card of a lane: plain on this side, the model's blue background on the other */
+.lane-row { position: relative; z-index: 1; align-items: start; }
+.lane-card { min-width: 0; padding: var(--space-xs) var(--space-sm) var(--space-sm); border: var(--line); border-radius: var(--radius-md); background: var(--bg-term); }
+.lane-card.model { background: var(--bg-model); border-color: var(--border-selected); }
+.lane-card.none { background: transparent; }
+.lane-who { margin-bottom: var(--space-3xs); font-size: var(--fs-label); color: var(--text-dim); }
+.lane-text {
+  max-height: 260px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: var(--fs-meta)/var(--lh-body) var(--mono); color: var(--text);
+}
+.lane-note { font-size: var(--fs-meta); line-height: var(--lh-body); color: var(--text-dim); }
+.lane-more { display: block; margin-top: var(--space-2xs); padding: 0; border: 0; background: none; color: var(--accent); font: var(--fs-label) var(--sans); text-decoration: underline; cursor: pointer; }
+
+/* a real value on this side and its placeholder on the other, in the color of the Masked level */
+.lanes mark { padding: 0 2px; border-radius: var(--radius-xs); background: #e3c04d1f; color: var(--lv3); }
+.lanes mark.secret { background: #ff7b721f; color: var(--lv1); }
+.lanes mark.real { background: transparent; color: var(--text-bright); box-shadow: inset 0 -1px 0 var(--lv3); }
+
+/* the tool calls of an answer */
+.lane-call { margin-top: var(--space-xs); padding-top: var(--space-xs); border-top: var(--line); }
+.lane-call-name { font: var(--fw-semibold) var(--fs-label) var(--mono); color: var(--text-soft); }
+
+/* the instruction files with their level */
+.lane-files { display: flex; flex-direction: column; gap: var(--space-3xs); margin: 0; padding: 0; list-style: none; font-size: var(--fs-meta); }
+.lane-files li { display: flex; align-items: baseline; gap: var(--space-xs); min-width: 0; }
+.lane-files b { color: var(--c); font-weight: var(--fw-bold); }
+.lane-files span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); color: var(--text-bright); }
+.lane-files i { margin-left: auto; font-style: normal; color: var(--text-dim); white-space: nowrap; }
+
+/* the crossing: an arrow drawn across the middle, what Ombria did on it, and the values swapped under it */
+.lane-mid { display: flex; flex-direction: column; align-items: center; gap: var(--space-2xs); padding-top: 22px; color: var(--text-dim); }
+.lane-mid.masked { color: var(--lv3); }
+.lane-mid.structure { color: var(--lv2); }
+.lane-mid.blocked { color: var(--lv1); }
+.lane-arrow { position: relative; width: 100%; height: 2px; border-radius: 1px; background: currentColor; }
+.lane-arrow::after { content: ''; position: absolute; top: 50%; transform: translateY(-50%); border: 5px solid transparent; }
+.lane-mid.out .lane-arrow::after { right: -3px; border-left: 7px solid currentColor; border-right: 0; }
+.lane-mid.in .lane-arrow::after { left: -3px; border-right: 7px solid currentColor; border-left: 0; }
+/* what never leaves stops at the edge, with a cross */
+.lane-mid.stop .lane-arrow { width: 50%; align-self: flex-start; }
+.lane-mid.stop .lane-arrow::after { content: '\2715'; right: -6px; border: 0; font-size: 12px; line-height: 1; }
+.lane-label {
+  max-width: 100%; padding: 1px var(--space-sm); border: 1px solid currentColor; border-radius: var(--radius-pill);
+  background: var(--bg-panel); font-size: var(--fs-label); font-weight: var(--fw-semibold); line-height: 16px; text-align: center;
+}
+.lane-mid.clear .lane-label { border-color: var(--border-strong); }
+.lane-swaps { display: flex; flex-direction: column; gap: 2px; max-width: 100%; padding: var(--space-2xs) var(--space-xs); border-radius: var(--radius-sm); background: var(--bg-panel); }
+.swap { min-width: 0; overflow-wrap: anywhere; text-align: center; font: var(--fs-label)/1.5 var(--mono); color: var(--text-dim); }
+.swap .real { color: var(--text-bright); }
+.swap .ph { color: var(--lv3); }
+.swap .ph.secret { color: var(--lv1); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .lane-row { animation: lane-in var(--dur-med) ease-out; }
+  @keyframes lane-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+}
+
+/* narrow: the lanes stack and each crossing becomes a line with a down or up arrow; an answer starts from the model */
+@container (max-width: 560px) {
+  .lanes-head { display: flex; justify-content: space-between; }
+  .lane-name.middle { display: none; }
+  .lanes-body::before { display: none; }
+  .lane-row { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-2xs); }
+  .lane-row.received .lane-card.model { order: -2; }
+  .lane-row.received .lane-mid { order: -1; }
+  .lane-mid { flex-direction: row; flex-wrap: wrap; justify-content: flex-start; padding: 0 var(--space-sm); }
+  .lane-arrow { width: auto; height: auto; background: none; }
+  .lane-arrow::after { position: static; transform: none; border: 0 !important; content: '\2193'; font-size: var(--fs-body); }
+  .lane-mid.stop .lane-arrow { width: auto; }
+  .lane-mid.stop .lane-arrow::after { content: '\2715'; }
+  .lane-swaps { flex-direction: row; flex-wrap: wrap; gap: 2px var(--space-sm); background: transparent; padding: 0; }
+}

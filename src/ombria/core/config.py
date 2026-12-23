@@ -1,0 +1,46 @@
+"""Public configuration API for the Ombria core library."""
+
+from ombria.config.files import (
+    API_KEY_ENV,
+    API_KEY_PATH_ENV,
+    CONFIG_DIR,
+    DEFAULT_MODEL,
+    KEYS_DIR,
+    MODEL_ENV,
+    SECRETS_PATH,
+    USER_CONFIG_PATH,
+    api_key_source,
+    is_key_variable,
+    key_path,
+    load_api_key,
+    make_private_dir,
+    migrate_legacy_key,
+    private_paths,
+    remove_api_key,
+    save_api_key,
+    without_key_variables,
+    write_private_file,
+)
+
+# the names this module re-exports: the public API of this part of the core library
+__all__ = [
+    "API_KEY_ENV",
+    "API_KEY_PATH_ENV",
+    "CONFIG_DIR",
+    "DEFAULT_MODEL",
+    "KEYS_DIR",
+    "MODEL_ENV",
+    "SECRETS_PATH",
+    "USER_CONFIG_PATH",
+    "api_key_source",
+    "is_key_variable",
+    "key_path",
+    "load_api_key",
+    "make_private_dir",
+    "migrate_legacy_key",
+    "private_paths",
+    "remove_api_key",
+    "save_api_key",
+    "without_key_variables",
+    "write_private_file",
+]

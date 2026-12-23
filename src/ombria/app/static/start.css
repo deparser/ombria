@@ -1,0 +1,34 @@
+/* The start screen, shown when no folder is open: the name, what the app does, one action and the recent folders. */
+
+body { min-height: 100vh; }
+body {
+  display: flex; align-items: center; justify-content: center; padding: var(--space-xl);
+  background: var(--bg);
+}
+.start {
+  width: min(520px, 100%); display: flex; flex-direction: column; gap: var(--space-xl); padding: var(--space-2xl);
+  border: var(--line); border-radius: var(--radius-lg); background: var(--bg-panel);
+}
+.start h1, .start h2, .start p { margin: 0; }
+.start-head { display: flex; flex-direction: column; gap: var(--space-md); }
+.start h1 {
+  display: flex; align-items: center; gap: var(--space-md);
+  font-size: var(--fs-page); font-weight: var(--fw-semibold); color: var(--text-bright);
+}
+.start-logo { flex: none; }
+.start-lead { font-size: var(--fs-lead); line-height: var(--lh-body); color: var(--text-soft); }
+.start-open { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-md); }
+.start-error { min-height: 1.5em; color: var(--error); font-size: var(--fs-meta); line-height: var(--lh-body); }
+.start-error:empty { min-height: 0; }
+
+/* the recent folders: the name, and the full path under it */
+.start-recent { display: flex; flex-direction: column; gap: var(--space-xs); }
+.start-recent { padding-top: var(--space-lg); border-top: var(--line); }
+.start h2 { font-size: var(--fs-meta); font-weight: var(--fw-semibold); color: var(--text-soft); }
+#recent { list-style: none; margin: 0 calc(-1 * var(--space-sm)); padding: 0; display: flex; flex-direction: column; gap: var(--space-3xs); }
+#recent button {
+  width: 100%; display: flex; flex-direction: column; gap: var(--space-3xs); padding: var(--space-xs) var(--space-sm);
+  border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text-bright); text-align: left;
+}
+#recent button:hover { background: var(--bg-hover); color: var(--text-bright); }
+#recent .folder-path { color: var(--text-dim); font-size: var(--fs-meta); overflow-wrap: anywhere; }
