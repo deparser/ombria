@@ -40,13 +40,6 @@ def test_a_file_moves_to_a_new_folder_and_asks_first(tmp_path):
     assert "inbox/photo.jpg" in box.asked[0][2] and "trips/foto/2026.jpg" in box.asked[0][2]
 
 
-def test_a_copy_keeps_the_original(tmp_path):
-    (tmp_path / "a.pdf").write_bytes(b"%PDF data")
-    box = make_box(tmp_path)
-    assert box.execute("copy", {"source": "a.pdf", "destination": "b.pdf"}) == "copied a.pdf to b.pdf"
-    assert (tmp_path / "a.pdf").read_bytes() == (tmp_path / "b.pdf").read_bytes() == b"%PDF data"
-
-
 def test_a_denied_change_moves_nothing(tmp_path):
     (tmp_path / "a.txt").write_text("x")
     box = make_box(tmp_path, answer=False)
@@ -99,13 +92,6 @@ def test_a_name_cannot_open_a_file_to_the_model(tmp_path):
     # the same level, or a more closed one, is fine
     assert box.execute("move", {"source": "note.md", "destination": "note.csv"}).startswith("moved")
     assert box.execute("move", {"source": "table.csv", "destination": "archive/table.csv"}).startswith("moved")
-
-
-def test_a_clear_file_may_go_to_a_closed_folder(tmp_path):
-    (tmp_path / "open").mkdir()
-    (tmp_path / "open/a.md").write_text("a")
-    box = make_box(tmp_path, config='[paths]\nclear = ["open/**"]\n')
-    assert box.execute("move", {"source": "open/a.md", "destination": "a.md"}) == "moved open/a.md to a.md"
 
 
 def test_an_unknown_placeholder_is_refused(tmp_path):

@@ -56,6 +56,7 @@ ENTITY_LABELS: dict[str, str] = {
     "SECRET": "SECRET",
     "IT_LICENSE_PLATE": "PLATE",
     "VIN": "VIN",
+    "REFERENCE_CODE": "CODE",
     "CUSTOM_TERM": "TERM",
 }
 
@@ -207,6 +208,37 @@ COMMON_WORDS: frozenset[str] = frozenset(
         "doctor",
         "medico",
         "curante",
+        # roles in contracts, forms and letters
+        "assicurato",
+        "assicurata",
+        "contraente",
+        "beneficiario",
+        "beneficiaria",
+        "viaggiatore",
+        "passeggero",
+        "ospite",
+        "cliente",
+        "paziente",
+        "utente",
+        "dipendente",
+        "richiedente",
+        "candidato",
+        "candidata",
+        "inquilino",
+        "locatore",
+        "conduttore",
+        "bonifico",
+        "polizza",
+        "customer",
+        "patient",
+        "candidate",
+        "applicant",
+        "claimant",
+        "policyholder",
+        "tenant",
+        "landlord",
+        "payroll",
+        "pharmacist",
         # verbs that open a request or a sentence ("Scrivi a...", "Abito in..."), which the models take for a name
         "abito",
         "vivo",
@@ -521,6 +553,7 @@ NORMALIZERS: dict[str, Callable[[str], str]] = {
     "PHONE": _normalize_code,
     "PLATE": _normalize_code,
     "VIN": _normalize_code,
+    "CODE": _normalize_code,
     "SECRET": str.strip,
 }
 
@@ -540,11 +573,12 @@ class BlankNlpEngine(SpacyNlpEngine):
 
 def build_analyzer(detectors: Sequence[str] | None = None) -> AnalyzerEngine:
     """
-    Build a Presidio analyzer for Italian text. Building it is slow, so create it once and share it.
+    Build a Presidio analyzer for Italian and English text. Building it is slow, so create it once and share it.
 
-    The recognizers of the project find codes, phones, addresses and secrets by their shape. Names, places and
-    organizations come from the detectors, which can be replaced: a detector that is not installed is skipped and
-    listed in ``missing_detectors`` of the analyzer, so the caller can tell the user.
+    The recognizers of the project find codes, phones, addresses, secrets and companies with a legal form by their
+    shape or the words next to them. Names, places and the other organizations come from the detectors, which can be
+    replaced: a detector that is not installed is skipped and listed in ``missing_detectors`` of the analyzer, so the
+    caller can tell the user.
 
     :param detectors: the names to use, ``bastion`` and ``gliner``; None for the defaults
     :return: the analyzer, with ``active_detectors`` and ``missing_detectors`` describing what was built
@@ -562,7 +596,7 @@ def build_analyzer(detectors: Sequence[str] | None = None) -> AnalyzerEngine:
     # drop the default phone recognizer, which matches times, measures and ids: a shape recognizer replaces it
     registry.remove_recognizer("PhoneRecognizer", language=LANGUAGE)
 
-    # add the recognizers that look at the shape only: codes, phones, secrets, plates
+    # add the recognizers of the project: codes, phones, addresses, companies, secrets, plates
     for recognizer in build_shape_recognizers():
         registry.add_recognizer(recognizer)
 
@@ -606,7 +640,7 @@ def missing_detectors_message(analyzer: AnalyzerEngine) -> str:
     :param analyzer: an analyzer made by ``build_analyzer``
     :return: the message, or an empty text when every detector is active
     """
-    # without these detectors names, places and organizations are not found, only codes, phones and the like
+    # without these detectors names, places and most organizations are not found, only codes, phones and the like
     missing = getattr(analyzer, "missing_detectors", [])
     if not missing:
         return ""
@@ -1298,7 +1332,10 @@ class Masker:
             )
             if not is_known and is_lowercase and not is_lowercase_name:
                 return True
-            return self._is_code_identifier(text, finding.start, finding.end)
+
+            # a company with its legal form is sure, and "s.r.l." has the shape of a module path
+            is_sure_company = finding.entity_type == "ORGANIZATION" and finding.score >= recognizers.COMPANY_SCORE
+            return not is_sure_company and self._is_code_identifier(text, finding.start, finding.end)
 
         # everything else is masked
         return False

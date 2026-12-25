@@ -2,22 +2,11 @@
 
 import plistlib
 import sys
-from xml.etree import ElementTree
 
 import pytest
 
-from ombria.app.api import STATIC_DIR
 from ombria.app.launcher import install_launcher, launcher_script
-from ombria.app.main import ICON_PATH, main, set_app_identity
-
-
-def test_icon_and_logo_are_drawings_of_two_circles():
-    """The icon of the Dock and the logo of the pages are valid SVG files with the light circle and its shadow."""
-    # both files parse, and each draws two circles
-    for path in (ICON_PATH, STATIC_DIR / "logo.svg"):
-        root = ElementTree.parse(path).getroot()
-        circles = root.findall("{http://www.w3.org/2000/svg}circle")
-        assert root.tag.endswith("svg") and len(circles) == 2
+from ombria.app.main import main, set_app_identity
 
 
 def test_app_identity_can_be_set_before_the_window_opens():

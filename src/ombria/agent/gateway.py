@@ -9,9 +9,9 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from ombria.agent.providers import DEFAULT_PROVIDER, Provider, shape_request
+from ombria.agent.providers import DEFAULT_PROVIDER, Provider, SetupError, shape_request
 from ombria.agent.tools import ToolBox, parse_arguments
-from ombria.masking.masker import Masker
+from ombria.masking.masker import Masker, missing_detectors_message
 
 # The model does not know it is talking about masked data, so we tell it. The example avoids a real placeholder.
 SYSTEM_PROMPT = (
@@ -152,6 +152,10 @@ class Gateway:
         self.on_compact: Callable[[int], None] | None = None
         self.on_flow: Callable[[dict[str, Any]], None] | None = None
 
+        # asked, with the reason, before anything is sent while names cannot be detected; without it nothing is sent
+        self.ask_unmasked: Callable[[str], bool] | None = None
+        self._unmasked_allowed = False
+
         # start with an empty conversation and nothing sent yet
         self.history: list[dict[str, Any]] = []
         self.last_request: list[dict[str, Any]] = []
@@ -187,10 +191,14 @@ class Gateway:
 
         :param text: the user message in clear text
         :return: the answer in clear text
+        :raises SetupError: if a detector of names is missing and the user did not accept to go on
         :raises Exception: any error of the client, after the whole turn is removed from the history
         """
-        # a conversation that grew too much is summarized first, so the new turn is not removed with it on failure
+        # nothing leaves while names cannot be detected, unless the user accepts it
         self.cancel.clear()
+        self._require_detectors()
+
+        # a conversation that grew too much is summarized first, so the new turn is not removed with it on failure
         self._turn_cost = None
         self._compact_if_needed()
 
@@ -260,9 +268,12 @@ class Gateway:
                 for call in entry["tool_calls"]:
                     if self.cancel.is_set():
                         raise TurnCancelled
-                    output = self.tools.execute(
-                        call["function"]["name"], parse_arguments(call["function"]["arguments"])
-                    )
+
+                    # the view follows the tools one by one, while they run
+                    name = call["function"]["name"]
+                    if self.on_flow is not None:
+                        self.on_flow({"step": "running", "tool": name, "place": self.tools.place(name)})
+                    output = self.tools.execute(name, parse_arguments(call["function"]["arguments"]))
 
                     # a model that gets the same result again is stuck: tell it so, once the loop is clear
                     seen = (call["function"]["name"], output)
@@ -292,6 +303,32 @@ class Gateway:
         # the last round never has tool calls, so the answer of the last call is the result
         return answer
 
+    def _require_detectors(self) -> None:
+        """
+        Stop before sending when a detector of names is missing, unless the user accepts it for this conversation.
+
+        :return: nothing
+        :raises SetupError: if a detector is missing and the user did not accept to go on
+        """
+        # with every detector in place, or masking turned off on purpose, there is nothing to ask
+        warning = missing_detectors_message(self.masker.analyzer) if self.masker.enabled else ""
+        if not warning or self._unmasked_allowed:
+            return
+
+        # the answer holds for the conversation, a refusal only for this message
+        if self.ask_unmasked is None or not self.ask_unmasked(warning):
+            raise SetupError(f"Nothing was sent. {warning}")
+        self._unmasked_allowed = True
+
+    def _names_unchecked(self) -> bool:
+        """
+        Tell whether texts leave without a full search for names, so the views never say that nothing was there.
+
+        :return: true when masking is off or a detector of names is missing
+        """
+        # the same test that asks the user before the first message
+        return not self.masker.enabled or bool(missing_detectors_message(self.masker.analyzer))
+
     def _report_sent(self, start: int) -> None:
         """
         Tell the flow view what this request adds: each new message in clear text next to what was sent.
@@ -311,6 +348,7 @@ class Gateway:
                     "step": "instructions",
                     "files": self._reported_files,
                     "sent": self._instructions,
+                    "names_unchecked": self._names_unchecked(),
                     "swaps": self.masker.swaps(self._instructions),
                 }
             )
@@ -328,9 +366,11 @@ class Gateway:
                     "step": "sent",
                     "role": item["role"],
                     "tool": name,
+                    "place": self.tools.place(name) if name and self.tools is not None else "",
                     "clear": item["content"],
                     "sent": sent,
                     "secrets_only": bool(item.get(SECRETS_ONLY_KEY)),
+                    "names_unchecked": self._names_unchecked(),
                     "swaps": self.masker.swaps(sent, item["content"]),
                 }
             )
@@ -350,6 +390,7 @@ class Gateway:
         calls = [
             {
                 "tool": received.function.name,
+                "place": self.tools.place(received.function.name) if self.tools is not None else "",
                 "received": received.function.arguments,
                 "clear": restored["function"]["arguments"],
             }
@@ -574,18 +615,19 @@ class Gateway:
         """
         Describe the tools to the model with every description masked.
 
-        The descriptions of the connector tools come from the servers, which may write paths or account names in them,
-        so they go through the masker like every other text. Names and types stay as they are. The descriptions of the
-        built-in tools are fixed text of this program, so they are sent as they are.
+        The descriptions of the user's own tools come from their scripts, which may hold names or paths, so they go
+        through the masker like every other text. Names and types stay as they are. The descriptions of the built-in
+        tools are fixed text of this program, so they are sent as they are.
 
         :return: the schemas of the tools, masked; computed once for each set of tools
         """
         # the schemas change only when the tools change, so the masked copy is kept
         key = json.dumps(self.tools.schemas, sort_keys=True)
         if self._schemas_key != key:
-            external = getattr(self.tools, "external_tools", set())
             self._schemas = [
-                _map_descriptions(schema, self.masker.mask) if schema["function"]["name"] in external else schema
+                _map_descriptions(schema, self.masker.mask)
+                if schema["function"]["name"] in self.tools.user_tools
+                else schema
                 for schema in self.tools.schemas
             ]
             self._schemas_key = key

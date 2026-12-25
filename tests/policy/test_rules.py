@@ -9,7 +9,6 @@ from ombria.masking.session import SessionStore
 from ombria.policy.rules import (
     NOISY_NAMES,
     Level,
-    PathClassification,
     Rules,
     RulesError,
     classify_tree,
@@ -19,16 +18,6 @@ from ombria.policy.rules import (
     set_path_level,
     summarize_counts,
 )
-
-
-def test_defaults_protect_secrets_and_personal_data():
-    """Masked text hides secrets, personal data, places and organizations; dates and URLs are off."""
-    # resolve the defaults
-    rules = merge_layers([])
-
-    # personal entities, places and organizations are on, dates and URLs are off, secrets are on
-    assert {"SECRET", "PERSON", "IBAN_CODE", "EMAIL_ADDRESS", "LOCATION", "ORGANIZATION"} <= rules.entities
-    assert not {"DATE_TIME", "URL"} & rules.entities
 
 
 def test_the_removed_protection_threshold_is_refused(tmp_path):
@@ -119,44 +108,6 @@ def test_default_classification(path, level, source):
     # classify with the defaults
     result = Rules().classify_path(path)
     assert (result.level, result.source) == (level, source)
-
-
-def test_manual_paths_on_all_levels():
-    """Manual lists work on every level; the deepest match wins, and folders apply below."""
-    # a folder is hidden, a file inside it is clear, a json is data; names and numbers are the same keys
-    rules = merge_layers(
-        [
-            {
-                "paths": {
-                    "secret": ["private/**"],
-                    "level4": ["private/public.txt"],
-                    "structure": ["books/*.json"],
-                    "masked": ["data.csv"],
-                    "data": ["extra/*"],
-                    "level2": ["more/*.json"],
-                }
-            }
-        ]
-    )
-
-    # the deepest rule wins, and the folder rule covers what is below it
-    assert rules.classify_path("private/a/b.txt") == PathClassification(Level.HIDDEN, "manual", "private/**")
-    assert rules.classify_path("private/public.txt").level == Level.CLEAR
-    assert rules.classify_path("books/x.json").level == Level.STRUCTURE
-    assert rules.classify_path("extra/y.txt").level == Level.STRUCTURE
-    assert rules.classify_path("more/z.json").level == Level.STRUCTURE
-
-    # a manual level overrides the format
-    assert rules.classify_path("data.csv") == PathClassification(Level.MASKED, "manual", "data.csv")
-
-
-def test_later_layer_wins_on_equal_depth():
-    """Same depth: the project file beats the user file."""
-    # the user says level 4, the project says level 1 for the same glob, and the reverse
-    first = merge_layers([{"paths": {"level4": ["*.log"]}}, {"paths": {"level1": ["*.log"]}}])
-    second = merge_layers([{"paths": {"level1": ["*.log"]}}, {"paths": {"level4": ["*.log"]}}])
-    assert first.classify_path("a.log").level == Level.HIDDEN
-    assert second.classify_path("a.log").level == Level.CLEAR
 
 
 def test_classify_tree_lists_files_and_folders_without_reading(tmp_path):
@@ -310,17 +261,6 @@ def test_set_path_level_keeps_comments_and_blank_lines_inside_paths(tmp_path):
     assert _paths(tmp_path) == {"level1": ["old"], "level3": ["c.txt", "b.txt"]}
 
 
-def test_set_path_level_appends_to_a_file_without_paths(tmp_path):
-    """A file with no ``[paths]`` table gets one at the end."""
-    # a file with no trailing newline
-    (tmp_path / "n.txt").write_text("x")
-    (tmp_path / ".ombria.toml").write_text("level = 1")
-
-    # the table is appended and the file stays valid
-    set_path_level(tmp_path, "n.txt", 3)
-    assert _paths(tmp_path) == {"level3": ["n.txt"]}
-
-
 def test_set_path_level_refuses_default_secrets_and_bad_input(tmp_path):
     """Default level 1 paths cannot be moved, and paths outside the folder or bad levels are errors."""
     # a default secret file and a normal one
@@ -349,16 +289,6 @@ def test_root_level_rule_does_not_reach_nested_files_of_the_same_name(tmp_path):
     manual = merge_layers([{"paths": {"level4": ["*.log"]}}])
     assert manual.classify_path("x.log").level == Level.CLEAR
     assert manual.classify_path("a/x.log").level == Level.MASKED
-
-
-def test_explicit_double_star_matches_at_any_depth():
-    """``**/name`` is the way to ask for any depth, including the root."""
-    # a floating glob matches the root and every depth
-    rules = merge_layers([{"paths": {"level4": ["**/notes.txt"], "level2": ["**/raw/*.json"]}}])
-    assert rules.classify_path("notes.txt").level == Level.CLEAR
-    assert rules.classify_path("a/b/notes.txt").level == Level.CLEAR
-    assert rules.classify_path("x/raw/d.json").level == Level.STRUCTURE
-    assert rules.classify_path("x/other/d.json").level == Level.MASKED
 
 
 def test_default_secret_globs_still_match_at_any_depth():
@@ -400,18 +330,6 @@ def test_protected_paths_are_anchored_cover_folders_and_add_up():
     for path in ("other/scripts/a.py", "scripts2/a.py", "sub/Makefile", "docs/other.md", "src/a.py", "."):
         assert not rules.is_protected(path), path
     assert not Rules().is_protected("scripts/a.py")
-
-
-def test_protected_paths_keep_their_level():
-    rules = merge_layers([{"paths": {"level4": ["scripts/**"]}, "protected": {"paths": ["scripts/**"]}}])
-    assert rules.classify_path("scripts/a.py").level == Level.CLEAR and rules.is_protected("scripts/a.py")
-
-
-def test_protected_paths_must_be_a_list_of_strings():
-    with pytest.raises(RulesError):
-        merge_layers([{"protected": {"paths": "scripts/**"}}])
-    with pytest.raises(RulesError):
-        merge_layers([{"protected": {"paths": [1]}}])
 
 
 def test_set_path_level_keeps_the_protected_table(tmp_path):

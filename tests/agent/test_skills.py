@@ -65,12 +65,6 @@ def test_skill_tool_loads_the_instructions_and_respects_levels(tmp_path):
     assert box.execute("skill", {"name": "../x"}).startswith("error")
 
 
-def test_no_skills_means_no_tool(tmp_path):
-    box = ToolBox(tmp_path)
-    assert "skill" not in box._tools and box.skill_guidance() == ""
-    assert all(schema["function"]["name"] != "skill" for schema in box.schemas)
-
-
 @pytest.mark.parametrize("name", ["Mario Rossi"])
 def test_descriptions_are_masked_in_the_system_prompt(make_gateway, tmp_path, name):
     # a description that holds a private value

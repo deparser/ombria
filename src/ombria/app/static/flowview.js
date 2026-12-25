@@ -1,7 +1,7 @@
 /**
  * The two lanes of a conversation: what stays on this computer on the left, what the model gets on the right, and in
  * the middle, on the edge of the computer, an arrow for each crossing with what Ombria did to it. Steps are drawn in
- * the order they happened. The flow window and the Detail tab of a chat draw the same lanes.
+ * the order they happened. The Detail tab of a chat draws them; the flow window draws a map instead (flowmap.js).
  *
  * The steps hold real values, so they are only ever shown on this computer. Text is inserted as text, never as HTML.
  */
@@ -13,7 +13,7 @@ const SHORT_CHARS = 700;
 const PLACEHOLDER = /<[A-Z][A-Z_]*_\d+>/g;
 
 /**
- * Create an element with attributes and children. This page has no other helpers: the flow window loads only this.
+ * Create an element with attributes and children. The flow window reads this file too, so it imports nothing.
  * @param {string} tag the tag name
  * @param {Object} attrs `class`, `text` and other attributes
  * @param {Array} children elements or strings; empty ones are skipped
@@ -123,16 +123,28 @@ function crossing(direction, label, tone, swaps = []) {
 }
 
 /**
+ * The verdict of a text that left while names could not be found.
+ * @param {number} count how many values were masked anyway
+ * @returns {{label: string, tone: string}} the words and their color
+ */
+function unchecked(count) {
+  return { label: count ? `${count} masked, names not checked` : 'names not checked', tone: 'unchecked' };
+}
+
+/**
  * Say what Ombria did to a text on its way out.
  * @param {Object} step a `sent` step
  * @returns {{label: string, tone: string}} the words and their color
  */
-function outVerdict(step) {
+export function outVerdict(step) {
   // a withheld output and a structure card say more than masking
   const sent = step.sent || '';
+  if (sent.startsWith('result:') && sent.includes('output withheld')) return { label: 'only finished or failed leaves', tone: 'structure' };
   if (sent.startsWith('exit code:') && sent.includes('output withheld')) return { label: 'only the exit code leaves', tone: 'structure' };
   if (/^\[?(structure|table|fields)/i.test(sent) || sent.includes('fields (Table Schema)')) return { label: 'only the structure leaves', tone: 'structure' };
   const count = (step.swaps || []).length;
+  // without a detector of names, a text with nothing masked is not a text with nothing private
+  if (step.names_unchecked && !step.secrets_only) return unchecked(count);
   if (count) return { label: `Ombria masks ${count} ${count === 1 ? 'value' : 'values'}`, tone: 'masked' };
   if (step.secrets_only) return { label: 'level 4: leaves in clear', tone: 'clear' };
   return { label: step.clear === sent ? 'nothing to mask' : 'changed before leaving', tone: step.clear === sent ? 'clear' : 'masked' };
@@ -155,11 +167,14 @@ function clock(at) {
 function rows(step) {
   const values = (step.swaps || []).map((swap) => swap.value);
 
+  // the progress of a turn is drawn by the flow window only: nothing crossed the edge of the computer
+  if (['message', 'asked', 'running', 'ended'].includes(step.step)) return [];
+
   // the instructions of the project, which go with every message
   if (step.step === 'instructions') {
     const files = step.files || [];
     const count = (step.swaps || []).length;
-    const verdict = count
+    const verdict = step.names_unchecked && files.some((file) => file.level !== 4) ? unchecked(count) : count
       ? { label: `Ombria masks ${count} ${count === 1 ? 'value' : 'values'}`, tone: 'masked' }
       : files.length && files.every((file) => file.level === 4) ? { label: 'level 4: leaves in clear', tone: 'clear' }
         : { label: 'nothing to mask', tone: 'clear' };
@@ -217,8 +232,8 @@ function rows(step) {
   // what only the user sees: the output of a command, the changes to the data
   return [h('div', { class: 'lane-row local' }, [
     card('here', `Only for you: ${step.title || 'output'}`, [textBlock(step.clear || '', [])]),
-    crossing('stop', 'never sent', 'blocked'),
-    card('none', 'Nothing', [h('div', { class: 'lane-note', text: 'The model never gets this.' })]),
+    crossing('stop', 'stays here', 'blocked'),
+    card('none', 'Not this copy', [h('div', { class: 'lane-note', text: 'The full copy stays on this computer. If the model gets a result, it is the next step.' })]),
   ])];
 }
 

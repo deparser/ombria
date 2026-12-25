@@ -1,0 +1,26 @@
+{
+  "texts": 21,
+  "values": 71,
+  "fully_masked": 23,
+  "partly_masked": 1,
+  "leaked_characters": 0.5658,
+  "leaked_characters_95": [
+    0.4279,
+    0.7236
+  ],
+  "leaked_characters_every_label": 0.5658,
+  "masked_in_excess": 0,
+  "masked_in_excess_per_1000_words": 0.0,
+  "fully_masked_by_type": {
+    "ADDRESS": "4/5",
+    "DATE": "1/1",
+    "EMAIL": "3/3",
+    "ID": "3/3",
+    "LOCATION": "0/12",
+    "ORG": "3/4",
+    "PERSON": "0/34",
+    "PHONE": "7/7",
+    "PLATE": "1/1",
+    "SECRET": "1/1"
+  }
+}

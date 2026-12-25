@@ -54,7 +54,9 @@
   <!-- menu bar: the actions of the window, grouped as in a code editor -->
   <nav id="menubar" aria-label="Menu">
     <button type="button" class="menu-btn" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+    <button type="button" class="menu-btn" data-menu="edit" aria-haspopup="menu" aria-expanded="false">Edit</button>
     <button type="button" class="menu-btn" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+    <button type="button" class="menu-btn" data-menu="run" aria-haspopup="menu" aria-expanded="false">Run</button>
     <button type="button" class="menu-btn" data-menu="settings" aria-haspopup="menu" aria-expanded="false">Settings</button>
     <button type="button" class="menu-btn" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
   </nav>
@@ -83,7 +85,7 @@
       <button type="button" id="btn-flow" class="strip-btn" aria-label="Flow: what the model sees" title="Flow&#10;What stays on this computer and what the model receives, live, in its own window.">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="6" height="5" rx="1"></rect><rect x="15" y="15" width="6" height="5" rx="1"></rect><path d="M9 6.5h4a2 2 0 0 1 2 2V15"></path><path d="M13 13l2 2 2-2"></path></svg>
       </button>
-      <button type="button" id="btn-settings" class="strip-btn" aria-label="Model settings" title="Settings&#10;The provider, the model and how it reasons.">
+      <button type="button" id="btn-settings" class="strip-btn" aria-label="Settings" title="Settings&#10;The model, privacy and your tools.">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"></path></svg>
       </button>
     </nav>
@@ -91,7 +93,7 @@
     <!-- explorer: the tree with the level of each file, and the data level setter -->
     <aside id="explorer" aria-label="Project files">
       <h2 id="explorer-title" class="panel-title">Project</h2>
-      <div id="tree" role="tree" tabindex="0" aria-label="Project files"></div>
+      <div id="tree" aria-multiselectable="true" role="tree" tabindex="0" aria-label="Project files"></div>
       <div id="git-panel" hidden></div>
       <div id="search-panel" hidden></div>
       <div id="chats-panel" hidden>
@@ -105,11 +107,29 @@
         <div id="chats-list"></div>
       </div>
       <div id="level-setter">
-        <h2 class="panel-title small">Data level</h2>
-        <div id="sel-name" class="sel-name">Nothing selected</div>
-        <div id="sel-source" class="hint"></div>
-        <div id="level-opts" role="group" aria-label="Data level of the selection"></div>
-        <div id="sel-meaning" class="hint"></div>
+        <h2 class="panel-title small">
+          <button type="button" id="level-toggle" aria-expanded="true" title="Show or hide the data level panel">
+            <span class="chev" aria-hidden="true"></span><span id="level-title">Data level</span><span id="level-now"></span>
+          </button>
+        </h2>
+        <!-- the same skeleton for every selection, so nothing moves: what is selected, its level, its tool setting -->
+        <div class="sel-head">
+          <div id="sel-name" class="sel-name">Nothing selected</div>
+          <div id="sel-source" class="sel-line"></div>
+        </div>
+        <section class="setter">
+          <div class="setter-head"><span>Level</span>
+            <button type="button" id="level-reset" class="setter-link" title="Back to automatic&#10;Removes the level you chose, so the app decides again from the file type and the project rules.">Reset</button>
+          </div>
+          <div id="level-opts" class="setter-opts" role="group" aria-label="Data level of the selection"></div>
+        </section>
+        <section class="setter">
+          <div class="setter-head"><span>Model tool</span>
+            <button type="button" id="tool-more" class="setter-link" title="Tools of the model&#10;What each choice means, and all the tools of this project.">How it works</button>
+          </div>
+          <div id="tool-opts" class="setter-seg" role="group" aria-label="Tool of the model" aria-describedby="tool-note"></div>
+          <div id="tool-note" class="sel-line"></div>
+        </section>
       </div>
     </aside>
 
@@ -133,8 +153,14 @@
             <div class="file-part">
               <div class="file-bar">
                 <span class="crumbs"></span>
-                <button type="button" class="btn-view" aria-pressed="false" title="As the model sees it&#10;Shows the text of this file after masking, exactly as it would leave this computer.">
+                <button type="button" class="btn-view btn-table" aria-pressed="false" hidden title="Table&#10;Shows this table with its columns and rows, real values. Only you see it: nothing is sent.">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 10h18M3 15h18M9 4v16"></path></svg><span class="btn-label">Table</span>
+                </button>
+                <button type="button" class="btn-view btn-model" aria-pressed="false" title="As the model sees it&#10;Shows the text of this file after masking, exactly as it would leave this computer.">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg><span class="btn-label">As the model sees it</span>
+                </button>
+                <button type="button" class="btn-view btn-run" hidden title="Run file (F5)&#10;Saves this file and runs it in your terminal, on this computer. Nothing it prints is sent to the model.">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M7 4l13 8-13 8z"></path></svg><span class="btn-label">Run</span>
                 </button>
               </div>
               <div class="banner">
@@ -146,6 +172,8 @@
               <div class="code">
                 <div class="editor" aria-label="File content"></div>
                 <div class="model-view" aria-label="What the model receives" hidden></div>
+                <div class="table-view" aria-label="The table, with its real values" hidden></div>
+                <div class="file-viewer" aria-label="Preview of the file" hidden></div>
               </div>
             </div>
             <div class="view-part" hidden></div>
@@ -183,15 +211,20 @@
           <!-- the commands that match what is typed after a slash, shown above the box -->
           <div id="cmd-suggest" role="listbox" aria-label="Commands" hidden></div>
           <label for="prompt" class="sr-only">Message</label>
-          <textarea id="prompt" aria-controls="cmd-suggest" aria-autocomplete="list" placeholder="Ask about your files… (/ for commands)"></textarea>
+          <textarea id="prompt" aria-controls="cmd-suggest" aria-autocomplete="list" rows="1" placeholder="Ask about your files… (/ for commands)"></textarea>
           <div id="composer-row">
-            <label for="mode-select" class="sr-only">What the model may do without asking</label>
-            <select id="mode-select" title="What the model may do without asking">
-              <option value="ask">Ask before changes</option>
-              <option value="edits">Auto-edit files</option>
-              <option value="auto">Auto-allow all</option>
-              <option value="readonly">Read-only</option>
-            </select>
+            <div id="composer-tools">
+              <label for="mode-select" class="sr-only">What the model may do without asking</label>
+              <select id="mode-select" title="What the model may do without asking&#10;Your tools with internet ask in every mode, except the commands you always allowed.">
+                <option value="ask">Ask before changes</option>
+                <option value="edits">Auto-edit files</option>
+                <option value="auto">Auto-allow all</option>
+                <option value="readonly">Read-only</option>
+              </select>
+              <!-- the model and its effort; their menus lead to the settings for everything else -->
+              <button type="button" id="btn-model" class="composer-btn" aria-haspopup="dialog" aria-expanded="false"><span class="composer-btn-text"></span></button>
+              <button type="button" id="btn-effort" class="composer-btn" aria-haspopup="menu" aria-expanded="false" title="Reasoning effort&#10;How much the model thinks before it answers. More is slower and costs more." hidden><span class="composer-btn-text"></span></button>
+            </div>
             <button type="button" id="btn-send" class="primary-btn" title="Send&#10;Sends the message with each file at its level. Enter also sends.">Send</button>
             <button type="button" id="btn-stop" class="danger-btn" hidden title="Stop&#10;Ends the current answer. Nothing more is sent.">Stop</button>
           </div>
@@ -263,18 +296,18 @@
     </div>
   </div>
 
-  <!-- settings, in tabs: the provider and the model, what stays private, and the connectors -->
+  <!-- settings, in tabs: the provider and the model, what stays private, and the tools -->
   <div id="settings" class="overlay" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="sheet-head">
         <h2 id="settings-title" class="sheet-title">Settings</h2>
         <button type="button" id="settings-close" class="icon-btn" data-icon="close" aria-label="Close"></button>
       </div>
-      <!-- three tabs: the model and its key, what stays private, and the connectors of the user -->
+      <!-- three tabs: the model and its key, what stays private, and the tools of the user -->
       <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings">
         <button id="settings-tab-model" class="sub-tab active" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-model" data-pane="model">Model</button>
         <button id="settings-tab-privacy" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-privacy" data-pane="privacy" tabindex="-1">Privacy</button>
-        <button id="settings-tab-connectors" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-connectors" data-pane="connectors" tabindex="-1">Connectors</button>
+        <button id="settings-tab-tools" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-tools" data-pane="tools" tabindex="-1">Tools</button>
       </div>
       <div class="sheet-body">
         <div id="settings-pane-model" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-model">
@@ -318,7 +351,7 @@
             <input id="model-search" class="field-input" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off">
             <button type="button" id="model-refresh" class="ghost-btn">Refresh</button>
           </div>
-          <div id="model-list" role="listbox" aria-label="Models of the provider"></div>
+          <div id="model-list" class="model-list" role="listbox" aria-label="Models of the provider"></div>
           <div id="model-note" class="hint">Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.</div>
           <div class="field-grid">
             <label id="effort-field" class="field"><span>Reasoning effort</span><select id="set-effort" class="field-input"></select></label>
@@ -355,45 +388,53 @@
               <button id="btn-forget" type="button" class="ghost-btn">Forget what is kept</button></div>
           </section>
         </div>
-        <div id="settings-pane-connectors" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-connectors" hidden>
-          <!-- the guide comes first and stays open while there is no connector: the user must know what one is before adding it -->
-          <details id="connector-guide" class="connector-guide">
-            <summary>How connectors work</summary>
-            <div class="connector-guide-body">
-              <p><strong>What they are.</strong> The model cannot reach the network or your other folders: its code runs in a sandbox. A connector is a small program on this computer that gives it a few fixed actions, such as reading a calendar or syncing a watch. Ombria starts it <em>outside</em> the sandbox, with your rights, so it is as safe as the program you add.</p>
-              <p><strong>Where they apply.</strong> The list is yours, not the project's: it is saved in your user folder, where the model cannot change it. Each connector is offered only in the projects it is made for. Those of other projects are listed apart, and do nothing here.</p>
-              <p><strong>What the model sees.</strong> What a connector returns is masked, like a file at level 3. "In clear" masks only the secrets: choose it only for answers that hold nothing private. Actions that only read run at once; any other action waits for your confirmation.</p>
-              <p><strong>Make one in three steps.</strong></p>
+        <div id="settings-pane-tools" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-tools" hidden>
+          <!-- what the kinds of tools are comes first, then the tools of this project and how to add one -->
+          <section class="key-box" aria-labelledby="tools-how">
+            <h3 id="tools-how" class="panel-title small">What the model can run</h3>
+            <p class="hint">A script has two separate settings. Its <strong>level</strong> says what the model can <strong>see</strong>. <strong>Tool of the model</strong> says whether the model can <strong>call it by name</strong>, and where it runs. No script is a tool until you choose it.</p>
+            <div class="tool-kinds-box">
+              <table class="tool-kinds">
+                <thead><tr><th scope="col">Kind</th><th scope="col">Where it runs</th><th scope="col">Internet</th><th scope="col">Asks you</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Tools of Ombria<small>read, search, write, run code, git</small></th><td>Ombria does the work; code runs in the sandbox</td><td>No, except git pull</td><td>Before it changes a file or runs code, as the permission mode says</td></tr>
+                  <tr><th scope="row">Your tools, in the sandbox<small>scripts you chose</small></th><td>In the sandbox</td><td>No</td><td>Before it runs, as the permission mode says</td></tr>
+                  <tr><th scope="row">Your tools, with internet<small>scripts you chose</small></th><td>Outside the sandbox, with your rights</td><td class="internet">Yes</td><td>Before each command, in every permission mode</td></tr>
+                  <tr><th scope="row">Other scripts<small>not tools: the default</small></th><td>Only if the model runs them as code, in the sandbox</td><td>No</td><td>Before it runs, as the permission mode says</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+          <!-- the scripts the user made tools, in ~/.ombria/tools.json: changed only by the user, never by the model -->
+          <section class="key-box" aria-labelledby="tools-title">
+            <h3 id="tools-title" class="panel-title small">Your tools in this project</h3>
+            <p class="hint">Changes here apply at once, also to the open chat; Save is not needed.</p>
+            <ul id="tools-list" class="mytool-list" aria-live="polite"></ul>
+            <h4 class="panel-title small tool-add-title">Make a script a tool</h4>
+            <div class="key-row">
+              <label for="tool-script" class="sr-only">A script of this project</label>
+              <select id="tool-script" class="field-input"></select>
+              <label for="tool-mode" class="sr-only">Where it runs</label>
+              <select id="tool-mode" class="field-input"></select>
+              <button id="tool-add" class="primary-btn" type="button">Make it a tool</button>
+            </div>
+            <p id="tools-others" class="hint"></p>
+            <p id="tools-note" class="hint"></p>
+          </section>
+          <details class="mytool-guide">
+            <summary>Write a script that is safe as a tool with internet</summary>
+            <div class="mytool-guide-body">
+              <p>The model chooses the arguments, so the script must be safe whatever they are.</p>
               <ol>
-                <li><em>New from the safe skeleton…</em> creates <code>scripts/NAME_mcp.py</code>, protected: the model can read it but never change it.</li>
-                <li>Write its actions, or have a model write them: <button id="connector-brief" type="button" class="ghost-btn">Copy the brief for a model</button> and paste it with what the connector must do. Read what it wrote before going on.</li>
-                <li>Choose the script below, <em>Try it</em>, read the command and the actions, then <em>Add…</em>.</li>
+                <li>It does a few fixed things, never "run this command" or "open this address".</li>
+                <li>It checks its arguments, and changes one thing at a time.</li>
+                <li>It starts with a plain command, such as <code>read</code> or <code>add</code>: you can stop the question for <code>read</code> and still be asked for <code>add</code>.</li>
+                <li>It prints only what the model needs. Masking finds names and codes, not every private number.</li>
+                <li>It reads its keys from a level 1 file, such as <code>.env</code>, and never prints them.</li>
+                <li>Its first comment or docstring says what it does: the model reads it to know when to use the tool.</li>
               </ol>
-              <p><strong>A safe connector</strong> has fixed actions; checks every argument (dates, numbers, values from a list, never a command, a path or an address); returns only what the action is for; marks every action that changes something, so you confirm it; and uses the narrowest permission of its service, read-only for mail.</p>
-              <p><strong>"Check" lines</strong> point at what to look at: a connector offered in every project, a script the model could change, an action that takes a command, a path or a URL as free text, and what Ombria finds in the code of a Python script: a shell, code built while it runs, files written or deleted, a key in the code, a <code>print</code>.</p>
-              <p><strong>Test before adding.</strong> After <em>Try it</em>, each action has a <em>Test</em> button: type its arguments and see its answer, which only you see. An action that changes something asks before it runs.</p>
-              <p><strong>Keys and packages.</strong> A key goes in a file next to the script with a name Ombria hides from the model, such as <code>service.key</code>, never in the code. Packages go in <code>scripts/.venv</code>: Ombria starts the script with it and protects that folder too.</p>
-              <p><strong>Programs made by others</strong> (a mail server, for example) are added by hand to the file named at the bottom, with <code>blocked</code> for the actions you do not want and <code>folders</code> for the projects that need them.</p>
-              <p><button id="connector-recipes" type="button" class="ghost-btn">Recipes: calendar, mail, files, devices…</button></p>
             </div>
           </details>
-          <!-- the MCP servers of the user, in ~/.ombria/mcp.json: changed only by the user, here or by hand, never by the model -->
-          <section class="key-box" aria-labelledby="connectors-title">
-            <h3 id="connectors-title" class="panel-title small">In this project</h3>
-            <p class="hint">Changes here apply at once, also to the open chat; Save is not needed.</p>
-            <ul id="connectors-list" class="connector-list" aria-live="polite"></ul>
-            <h4 id="connectors-other-title" class="panel-title small" hidden>Other projects</h4>
-            <ul id="connectors-other" class="connector-list" aria-labelledby="connectors-other-title" hidden></ul>
-            <h4 class="panel-title small">Add a script of this project</h4>
-            <div class="key-row">
-              <label for="connector-script" class="sr-only">A script of this project</label>
-              <select id="connector-script" class="field-input"></select>
-              <button id="connector-try" class="ghost-btn" type="button">Try it</button>
-              <button id="connector-new" class="ghost-btn" type="button">New from the safe skeleton…</button>
-            </div>
-            <div id="connector-trial" class="connector-trial" hidden></div>
-            <p id="connectors-note" class="hint"></p>
-          </section>
         </div>
         <div id="settings-error" class="error-note" role="alert" hidden></div>
       </div>
@@ -415,6 +456,7 @@
   <!-- a message about an action that failed, always on screen for a few seconds; the same text is kept in the chat log -->
   <div id="notice" role="alert" hidden>
     <span id="notice-text"></span>
+    <button id="notice-action" class="primary-btn" type="button" hidden></button>
     <button id="notice-close" class="icon-btn" type="button" data-icon="close" aria-label="Dismiss the message"></button>
   </div>
 
@@ -422,7 +464,7 @@
     <button type="button" id="st-branch" class="st-btn" hidden title="Git branch&#10;Click to switch branch or create one."></button>
     <span id="st-analysis" class="progress" hidden title="Masking&#10;Finding names, IBANs and secrets before anything is sent."><span class="fill"></span><span class="label"></span></span>
     <span id="context-used" class="right"></span>
-    <span id="st-model" title="Model&#10;The model that answers. Change it in Settings."></span>
+    <span id="st-model" title="Model&#10;The model that answers. Change it under the message box or in Settings."></span>
   </footer>
 </div>
 <script type="module" src="tooltip.js"></script>

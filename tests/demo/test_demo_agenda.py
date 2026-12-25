@@ -1,34 +1,33 @@
-"""Tests for the agenda of the demo: the MCP server itself, and how Ombria offers, confirms and masks it.
+"""Tests for the agenda of the demo: the script itself, and how Ombria offers, confirms and masks it as a tool.
 
 Every test works on a copy of the demo in a temporary folder, as ``demo/run.sh`` does, so the committed files never change.
 """
 
 import importlib.util
 import shutil
-import sys
 from datetime import date
 from pathlib import Path
 
 import pytest
 
-from ombria.agent.connectors import Connectors
+from ombria.agent.scripts import add_tool
 from ombria.agent.tools import ToolBox
 from ombria.policy.rules import load_rules
 from tests.conftest import tool_call
 
 DEMO = Path(__file__).resolve().parents[2] / "demo"
-SERVER = DEMO / "second_brain/scripts/agenda_server.py"
+SCRIPT = DEMO / "second_brain/scripts/agenda.py"
 TODAY = date(2026, 12, 20)
 
 
-def load_server():
+def load_script():
     """
-    Import the agenda server of the demo from its file.
+    Import the agenda of the demo from its file.
 
     :return: the module
     """
     # it is not part of a package, so it is loaded by path
-    spec = importlib.util.spec_from_file_location("demo_agenda_server", SERVER)
+    spec = importlib.util.spec_from_file_location("demo_agenda", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -42,7 +41,7 @@ def agenda():
     :return: the agenda and the module that defines it
     """
     # a fixed day makes the expected dates fixed
-    module = load_server()
+    module = load_script()
     return module.Agenda(TODAY), module
 
 
@@ -61,19 +60,18 @@ def copy(tmp_path):
 
 
 @pytest.fixture
-def hub(copy):
+def box(copy):
     """
-    Start the real agenda server of the copy, the way ``demo/run.sh`` configures it.
+    Make the agenda a tool of the copy, the way ``demo/run.sh`` does.
 
     :param copy: the copy of the demo
-    :return: the started connectors
+    :return: the tools of a session, and the questions asked to the user, who says yes
     """
-    # the same entry that run.sh writes: this interpreter, the copy's script, only its folder, masked results
-    entry = {"command": sys.executable, "args": [str(copy / "scripts/agenda_server.py")], "folders": [str(copy)]}
-    servers = Connectors({"agenda": {**entry, "level": "masked"}})
-    servers.start()
-    yield servers
-    servers.close()
+    add_tool(copy, "scripts/agenda.py", internet=True)
+    asked = []
+    tools = ToolBox(copy.resolve(), load_rules(copy), lambda *question: asked.append(question) or True)
+    tools.offer_user_tools()
+    return tools, asked
 
 
 def test_the_agenda_lists_the_next_45_days_in_order(agenda):
@@ -132,40 +130,32 @@ def test_the_agenda_refuses_wrong_arguments(agenda, call):
     assert len(events.events) == 5
 
 
-def test_the_server_offers_one_reading_tool_and_two_that_ask(hub):
-    assert hub.failed == []
-    assert {tool.name: tool.read_only for tool in hub.tools} == {
-        "agenda__list_events": True,
-        "agenda__add_event": False,
-        "agenda__delete_event": False,
-    }
+def test_the_agenda_is_a_tool_of_the_copy_and_nowhere_else(box, tmp_path):
+    tools, _ = box
+    schema = next(item["function"] for item in tools.schemas if item["function"]["name"] == "agenda")
+    assert schema["description"].startswith("Read and change a small invented agenda")
+    other = ToolBox(tmp_path.resolve(), confirm=lambda *_: True)
+    other.offer_user_tools()
+    assert "agenda" not in {item["function"]["name"] for item in other.schemas}
 
 
-def test_the_agenda_is_offered_in_the_copy_and_nowhere_else(hub, copy, tmp_path):
-    inside = ToolBox(copy.resolve(), load_rules(copy), lambda *_: True)
-    inside.add_connectors(hub)
-    outside = ToolBox(tmp_path.resolve(), confirm=lambda *_: True)
-    outside.add_connectors(hub)
-    names = {item["function"]["name"] for item in inside.schemas}
-    assert {"agenda__list_events", "agenda__add_event", "agenda__delete_event"} <= names
-    assert not any("__" in item["function"]["name"] for item in outside.schemas)
+def test_each_command_shows_what_will_run_and_a_change_is_kept(box, copy):
+    tools, asked = box
+    assert "ev1" in tools.execute("agenda", {"args": ["list"]})
+    added = tools.execute("agenda", {"args": ["add", "--title", "Pick up the tickets", "--day", "2027-01-05"]})
+    assert added.startswith("added ev6")
+    assert asked[0] == ("tool", "scripts/agenda.py list", "scripts/agenda.py list")
+    assert asked[1][2] == "scripts/agenda.py add --title 'Pick up the tickets' --day 2027-01-05"
+    assert "Pick up the tickets" in tools.execute(
+        "agenda", {"args": ["list", "--start=2027-01-05", "--end=2027-01-05"]}
+    )
+
+    # a failure tells the model only the exit code
+    assert tools.execute("agenda", {"args": ["delete", "ev99"]}).startswith("error: the script failed (exit code 1)")
 
 
-def test_a_change_of_the_agenda_asks_first_and_a_reading_does_not(hub, copy):
-    asked = []
-    box = ToolBox(copy.resolve(), load_rules(copy), lambda action, path, preview: asked.append((action, path)) or False)
-    box.add_connectors(hub)
-    assert "ev1" in box.execute("agenda__list_events", {})
-    assert asked == []
-    assert box.execute("agenda__delete_event", {"event_id": "ev1"}).startswith("error: user denied")
-    assert asked == [("connector", "agenda__delete_event")]
-    assert "ev1" in box.execute("agenda__list_events", {})
-
-
-def test_the_names_of_the_agenda_are_masked_before_the_model_sees_them(hub, copy, make_gateway):
-    box = ToolBox(copy.resolve(), load_rules(copy), lambda *_: True)
-    box.add_connectors(hub)
-    gateway, client = make_gateway([[tool_call("agenda__list_events", {})], "Done."], tools=box)
+def test_the_names_of_the_agenda_are_masked_before_the_model_sees_them(box, make_gateway):
+    gateway, client = make_gateway([[tool_call("agenda", {"args": ["list"]})], "Done."], tools=box[0])
     gateway.send("What is coming up?")
 
     # only the answer of the tool is checked, not the whole request
@@ -175,8 +165,8 @@ def test_the_names_of_the_agenda_are_masked_before_the_model_sees_them(hub, copy
         assert name not in result, name
 
 
-def test_the_model_cannot_change_the_agenda_server(copy):
+def test_the_model_cannot_change_the_agenda(copy):
     box = ToolBox(copy.resolve(), load_rules(copy), lambda *_: True)
-    original = SERVER.read_bytes()
-    assert "protected by the user" in box.execute("write", {"path": "scripts/agenda_server.py", "content": "x\n"})
-    assert (copy / "scripts/agenda_server.py").read_bytes() == original
+    original = SCRIPT.read_bytes()
+    assert "protected by the user" in box.execute("write", {"path": "scripts/agenda.py", "content": "x\n"})
+    assert (copy / "scripts/agenda.py").read_bytes() == original

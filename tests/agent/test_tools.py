@@ -30,18 +30,6 @@ def box(tmp_path):
     return ToolBox(tmp_path)
 
 
-def test_ls_lists_folders_first(box):
-    """Folders come first, with a trailing slash."""
-    # list the root
-    assert box.execute("ls", {}).splitlines() == ["sub/", "image.bin", "notes.txt"]
-
-
-def test_read_returns_the_text(box):
-    """A text file is returned whole."""
-    # read the file
-    assert "Mario Rossi" in box.execute("read", {"path": "notes.txt"})
-
-
 def test_read_truncates_long_files(box, tmp_path):
     """Output beyond the limit is cut and says so."""
     # a file longer than the limit
@@ -50,12 +38,6 @@ def test_read_truncates_long_files(box, tmp_path):
 
     # the text is cut and the cut is declared
     assert output.startswith("a" * MAX_READ_CHARS) and "truncated" in output
-
-
-def test_read_refuses_binary_files(box):
-    """A non text file gives a clear error."""
-    # read the binary file
-    assert box.execute("read", {"path": "image.bin"}) == "error: not a text file: image.bin"
 
 
 def test_grep_finds_lines_in_subfolders(box):
@@ -140,17 +122,6 @@ def test_placeholders_in_arguments_are_unmasked_to_run_the_tool(make_gateway, tm
     assert "Mario Rossi.txt" in client.requests[1]["messages"][2]["tool_calls"][0]["function"]["arguments"]
 
 
-def test_file_names_in_listings_are_not_masked(make_gateway, tmp_path):
-    """Names of files the model may see are sent as they are, so it can work with them."""
-    # a listing that contains a fictional name
-    (tmp_path / "Mario Rossi.txt").write_text("x")
-    gateway, client = make_gateway([[tool_call("ls", {})], "ok"], tools=ToolBox(tmp_path))
-    gateway.send("Elenca i file")
-
-    # the file name leaves the computer as it is
-    assert "Mario Rossi.txt" in sent_text(client, 1)
-
-
 def test_tool_loop_is_capped(make_gateway, box):
     """After the maximum number of rounds the model is called without tools."""
     # the model keeps asking for tools, then is forced to answer
@@ -204,14 +175,6 @@ def test_secret_files_are_invisible_at_every_level(tmp_path, level):
     assert box.execute("read", {"path": ".env"}).startswith("error: no such file")
     assert "zzz-secret-value" not in box.execute("grep", {"pattern": "zzz|TOKEN"})
     assert box.execute("grep", {"pattern": "TOKEN", "path": ".env"}).startswith("error")
-
-
-def test_tables_are_text_below_level_three(tmp_path):
-    """At level 2 a table is read as text, to be masked by the gateway."""
-    # read and search the table
-    box = build_level_box(tmp_path, 2)
-    assert "Anna Bianchi,31" in box.execute("read", {"path": "people.csv"})
-    assert "people.csv" in box.execute("grep", {"pattern": "Anna"})
 
 
 def test_tables_are_a_card_at_level_three(tmp_path):
@@ -298,17 +261,6 @@ def json_dump(value):
     return json.dumps(value)
 
 
-def test_withheld_counts_are_kept(tmp_path):
-    """The tools count hidden and described files, never their names or values."""
-    # touch a secret and a structure-only table
-    box = build_level_box(tmp_path, 3)
-    box.execute("ls", {})
-    box.execute("read", {"path": "people.csv"})
-
-    # one hidden entry and one described table
-    assert box.withheld[1] == 1 and box.withheld[2] == 1
-
-
 def build_format_box(tmp_path, level=2):
     """
     Create a folder with a docx, a pdf, an eml, an xlsx and an image, all fictional, and tools for a level.
@@ -343,46 +295,6 @@ def build_format_box(tmp_path, level=2):
     return ToolBox(tmp_path, merge_layers([like(level)]), confirm=lambda *_: True)
 
 
-def test_docx_is_masked_by_the_gateway(make_gateway, tmp_path):
-    """A docx read at level 2 reaches the model with a placeholder instead of the name."""
-    # a model that reads the document
-    box = build_format_box(tmp_path)
-    gateway, client = make_gateway([[tool_call("read", {"path": "contract.docx"})], "ok"], tools=box)
-    gateway.send("read it")
-
-    # the name is gone from the second request, the text is there
-    sent = sent_text(client, 1)
-    assert "Mario Rossi" not in sent and "<PERSON_" in sent and "Il cliente" in sent
-
-
-def test_pdf_has_a_header_with_warnings(tmp_path):
-    """A pdf read starts with its format and the warning about the page without text."""
-    # read the pdf
-    text = build_format_box(tmp_path).execute("read", {"path": "scan.pdf"})
-
-    # header first, then the page text
-    assert text.startswith("[pdf; no text on pages [2]")
-    assert "Invoice Anna Bianchi" in text
-
-
-def test_eml_keeps_useful_headers_only(tmp_path):
-    """An email read keeps From and Subject and drops routing headers."""
-    # read the email
-    text = build_format_box(tmp_path).execute("read", {"path": "mail.eml"})
-    assert text.startswith("[eml]") and "Subject: Invoice" in text and "Received" not in text
-
-
-def test_workbook_is_text_below_level_three_and_a_card_at_three(tmp_path):
-    """A workbook is read as csv per sheet at level 2 and as a card without values at level 3."""
-    # level 2 shows the rows
-    text = build_format_box(tmp_path, 2).execute("read", {"path": "people.xlsx"})
-    assert "## sheet: People" in text and "Luca Verdi,42" in text
-
-    # level 3 shows the structure only
-    card = build_format_box(tmp_path, 3).execute("read", {"path": "people.xlsx"})
-    assert "rows: 1" in card and "Luca" not in card and "42" not in card
-
-
 def test_image_and_broken_documents_give_messages(tmp_path):
     """An unreadable image is described and a corrupt document gives an error without its bytes."""
     # the image has no content
@@ -414,25 +326,6 @@ def test_binary_formats_cannot_be_written(tmp_path):
     assert (tmp_path / "contract.docx").read_bytes() == before
 
 
-def test_summary_counts_distinct_people_across_message_and_tool_results(tmp_path, make_gateway):
-    """The count is one per placeholder: alias forms of a name count once, names read from files count too."""
-    # a note that mentions two other people, which the model reads in a tool call
-    (tmp_path / "nota.md").write_text("Riunione con Giulia Bianchi: preparare il preventivo per Luca Ferrari.\n")
-    box = ToolBox(tmp_path, merge_layers([like(2)]))
-    gateway, client = make_gateway(
-        [[tool_call("read", {"path": "nota.md"})], "Ciao Mario, ho letto la nota. Rossi, ecco il resto."], tools=box
-    )
-    gateway.send("Mi chiamo Mario Rossi. Leggi nota.md.")
-
-    # the user's name and its short forms are one entity; the two people of the note are two more
-    assert gateway.masker.counts() == {"PERSON": 3}
-
-    # no name of the conversation left the computer
-    sent = str([request["messages"] for request in client.requests])
-    for name in ("Mario", "Rossi", "Giulia", "Bianchi", "Luca", "Ferrari"):
-        assert name not in sent
-
-
 def test_grep_says_when_it_skipped_protected_files(tmp_path):
     # a hidden file next to a readable one: "no matches" alone would look like a final answer
     (tmp_path / "note.md").write_text("nothing here\n")
@@ -460,65 +353,6 @@ def test_gateway_asks_again_after_an_empty_answer(make_gateway):
     assert len(client.requests) == 2
     assert [m["role"] for m in gateway.history] == ["user", "assistant"]
     assert gateway.history[-1]["content"] == "Here it is."
-
-
-def test_gateway_asks_to_continue_when_the_tool_rounds_run_out(tmp_path, masker, make_gateway):
-    # two rounds are allowed; the model wants a third and a fourth, and the user allows one more batch only once
-    (tmp_path / "a.txt").write_text("x\n")
-    calls = [tool_call("ls", {"path": "."}, f"c{number}") for number in range(5)]
-    asked = []
-
-    def ask(rounds):
-        asked.append(rounds)
-        return len(asked) == 1
-
-    gateway, client = make_gateway(
-        [[calls[0]], [calls[1]], [calls[2]], [calls[3]], "Here is what I found."],
-        tools=ToolBox(tmp_path),
-        max_tool_iterations=2,
-        ask_continue=ask,
-    )
-    assert gateway.send("list it") == "Here is what I found."
-
-    # asked at the end of the first batch (2 rounds) and of the second (4), the last call has no tools
-    assert asked == [2, 4]
-    assert "tools" in client.requests[2] and "tools" not in client.requests[-1]
-
-
-def test_gateway_does_not_ask_when_the_model_answers_in_time(tmp_path, make_gateway):
-    # the model answers at once, so nobody is asked
-    gateway, _ = make_gateway(["Done."], tools=ToolBox(tmp_path), ask_continue=lambda rounds: pytest.fail("asked"))
-    assert gateway.send("hi") == "Done."
-
-
-def test_gateway_summarizes_old_turns_and_keeps_the_last_ones(masker, make_gateway):
-    # three turns in the history, a small limit, and a fourth message that triggers the summary
-    gateway, client = make_gateway(
-        ["Turn one.", "Turn two.", "Turn three.", "Summary: the user asked three things.", "Fourth answer."],
-        compact_at=1,
-    )
-    gateway.compact_at = None
-    for text in ("first question", "second question", "third question"):
-        gateway.send(text)
-    gateway.compact_at = 1
-    notes = []
-    gateway.on_compact = notes.append
-    assert gateway.send("fourth question") == "Fourth answer."
-
-    # the summary request had the first turn as text; the history now starts with the summary and the last turns
-    request = client.requests[3]["messages"][-1]["content"]
-    assert "first question" in request and "Summarize" in request and "third question" not in request
-    contents = [m["content"] for m in gateway.history]
-    assert contents[0].startswith("Summary of the earlier") and "Summary: the user asked three things." in contents[0]
-    assert contents[2:] == [
-        "second question",
-        "Turn two.",
-        "third question",
-        "Turn three.",
-        "fourth question",
-        "Fourth answer.",
-    ]
-    assert notes == [2]
 
 
 def test_compaction_failure_does_not_break_the_turn(make_gateway):

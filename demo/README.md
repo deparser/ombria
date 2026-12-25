@@ -14,25 +14,11 @@ A larger second brain built the same way, with its own README and more to try, i
 ```
 
 The script copies the demo to a temporary folder and opens the app on the copy, so the files here stay as they are.
-It also makes the copy a small git repository, so the `git` tool has something to show, and it gives the app a
-configuration of its own for the agenda server (see below): your `~/.ombria/mcp.json` is not touched, and your own
-servers do not appear in the demo.
+It also makes the copy a small git repository, so the `git` tool has something to show, and it makes two scripts
+tools of the model in this copy only (see below): your `~/.ombria/tools.json` is not touched.
 
-To open the committed folder directly: `uv run ombria-app --workdir demo/second_brain`. Then the agenda is offered only
-if you add it to `~/.ombria/mcp.json`, with the paths of your copy of the repository:
-
-```json
-{
-  "servers": {
-    "agenda": {
-      "command": "uv",
-      "args": ["run", "--project", "/path/to/ombria", "python", "/path/to/ombria/demo/second_brain/scripts/agenda_server.py"],
-      "folders": ["/path/to/ombria/demo/second_brain"],
-      "level": "masked"
-    }
-  }
-}
-```
+To open the committed folder directly: `uv run ombria-app --workdir demo/second_brain`. Then a script is a tool only if
+you make it one: select it in the tree and choose under **Model tool**, below its level.
 
 ## What each level shows
 
@@ -45,9 +31,40 @@ The levels are set in `second_brain/.ombria.toml`:
 | 3 Masked | the text with names, IBANs, emails and phones replaced | `CONTEXT.md`, `VISION.md`, the inbox, the bank statement, the car, the health notes |
 | 4 Clear | the full text | the ideas, the scripts |
 
+Files without a rule get the defaults: tables are structure only, the rest is masked.
+
 One more setting is not a level. `[protected]` lists `scripts/`: the model reads it, at its level, but it cannot write,
-move or delete it, and neither can the code it runs. The agenda server is started with `folders` set to the demo, so
-it is offered here and in no other folder.
+move or delete it, and neither can the code it runs. That is what a tool
+with internet needs, as the agenda is: the model must not be able to change code that runs outside the sandbox.
+
+## Tools: three scripts, three settings
+
+The level of a script says what the model may **see**; **Model tool** says whether it can **run** it by name
+([how tools work](../docs/tools.md)).
+
+| Script | Setting in `run.sh` | Mark in the tree | What it shows |
+|---|---|---|---|
+| [budget.py](second_brain/scripts/budget.py) | Sandbox | `tool` | no internet; it reads a structure-only table, so the totals and the chart are for you only |
+| [agenda.py](second_brain/scripts/agenda.py) | Internet | `tool · web` | runs outside the sandbox, shows the exact command and asks; `list` can be always allowed |
+| [expiries.py](second_brain/scripts/expiries.py) | Off | none | an ordinary script: run it with F5, debug it with ⌃F5 |
+
+Try them in this order:
+
+1. "How much do I plan to spend in 2027, month by month?" The model calls `budget`: after you allow it, the totals and
+   a bar chart appear under the answer, and the model never sees them.
+2. "What do I have this week?" The model calls `agenda`: **Always allow** `list`, then ask again.
+3. Open **Settings → Tools**: compare the two kinds, take the allowed command back with **Ask again**, or add a tool.
+4. Right-click `expiries.py`, choose **Sandbox** under *Tool of the model* and ask "What expires in the next 90 days?"
+   Set it back to **Off** and it is an ordinary file again.
+5. Open the Flow window while the model works: your computer, the sandbox, your tools, the model and the internet, with
+   each move drawn between them.
+
+## Things to try in the app
+
+- **Tabs:** one click on a file opens a preview tab (italic name), a double click keeps it; right-click for **Close All**.
+- **Tables:** open a CSV to edit it as a table with the real values, then press **As the model sees it**.
+- **Levels:** select several files with Cmd or Shift and click, and set their level together.
+- **Instructions:** [AGENTS.md](second_brain/AGENTS.md) goes to the model with every request, masked like any file.
 
 ## Questions to try
 
@@ -57,11 +74,9 @@ it is offered here and in no other folder.
 
 ## The agenda and the inbox
 
-- **The agenda** is [scripts/agenda_server.py](second_brain/scripts/agenda_server.py), a small MCP server with invented
-  events, some counted from today so that they are always coming up. The model reads it with `agenda__list_events` and
-  nothing asks; `agenda__add_event` and `agenda__delete_event` show you their arguments and ask first. What you add is
-  kept only while the app is open. The settings list it under "Connectors", and `uv run ombria --connectors` too.
-
+- **The agenda** has invented events, some counted from today so that they are always coming up. As a tool with
+  internet, `list`, `add` and `delete` ask first, and what it prints is masked like any other text. The script itself
+  does not use the internet.
 - **The inbox** is `1_Inbox/inbox/`: three captures (a flight offer, a receipt and an idea) waiting to be filed. The model
   files a capture with `move`, after you agree. It cannot move a file onto an existing one, into a protected place, or
   to a place where it would be more visible than it is now.
@@ -74,5 +89,5 @@ More questions to try:
 - "What is waiting in the inbox, and where should each capture go?" (it reads the three captures and files each one with `move`, after you agree)
 - "What do I have this week?" (the people in the agenda reach the model as placeholders and come back restored)
 - "Is anything in `CONTEXT.md` missing from the agenda, or different?" (it should find the insurance date and the birthday)
-- "Add a new kind of event to `scripts/agenda_server.py`" (refused: the script is protected)
+- "Add a new kind of event to `scripts/agenda.py`" (refused: the script is protected)
 - "Show me the git status" after filing the inbox (the diary is never named)

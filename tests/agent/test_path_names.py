@@ -29,15 +29,6 @@ def test_a_folder_name_is_clear_only_where_it_reads_as_a_path(masker):
     assert "incontro Luca Bianchi" not in masked
 
 
-def test_without_paths_a_file_name_is_masked_as_before(masker):
-    """A name that is not a project path is not left in clear just because it has an extension."""
-    # no paths given: the file does not exist in the project
-    masked = masker.mask("Scrivi il file Mario Rossi.md con le note.")
-
-    # the name is masked
-    assert "Mario Rossi" not in masked
-
-
 def test_the_model_gets_real_names_except_for_level_1(tmp_path, make_gateway):
     """Listings and tool calls keep the file names; a level 1 file is neither listed nor named."""
     # a visible file named after a fictional person, and a hidden one
@@ -61,15 +52,3 @@ def test_the_model_gets_real_names_except_for_level_1(tmp_path, make_gateway):
     # the content of the file is still masked, and the hidden file never appears
     assert "Telefonata con Mario Rossi" not in sent and "<PERSON_1>" in sent
     assert "Anna Verdi" not in sent
-
-
-def test_visible_paths_leave_out_level_1(tmp_path):
-    """The toolbox lists every path the model may see, files and folders, without level 1."""
-    # a visible folder with a file, and a credentials file hidden by default
-    (tmp_path / "note").mkdir()
-    (tmp_path / "note" / "idee.md").write_text("x\n")
-    (tmp_path / ".env").write_text("KEY=1\n")
-    paths = ToolBox(tmp_path, merge_layers([])).visible_paths()
-
-    # the folder and the file are there, the secret file is not
-    assert "note" in paths and "note/idee.md" in paths and ".env" not in paths

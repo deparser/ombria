@@ -17,3 +17,6 @@ __pycache__/
 /build/
 /dist/
 *.egg-info/
+
+# the public datasets of the benchmark, downloaded by it
+/benchmark/data/

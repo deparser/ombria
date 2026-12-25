@@ -4,8 +4,8 @@
 
 A coding and data-analysis agent that works with the model provider you choose ([OpenRouter](https://openrouter.ai)
 by default, or any OpenAI-compatible API, a local server included) while masking personal data on your computer first.
-Names, IBANs, emails, phone numbers, addresses and secrets are looked for and replaced by placeholders before anything
-is sent, and restored in the answers. The model never reads a file that is hidden, and it never runs
+Names, companies, IBANs, emails, phone numbers, addresses, codes and secrets are looked for and replaced by
+placeholders before anything is sent, and restored in the answers. The model never reads a file that is hidden, and it never runs
 code itself: scripts run on your computer, in a sandbox.
 
 Finding personal data is statistical: some values can still pass in clear (see
@@ -64,8 +64,8 @@ uv run ombria-models --download     # fetches the two detector models once (abou
 ```
 
 The script copies the demo to a temporary folder, so the files in the repository never change while you try it. The
-copy is a small git repository, and it has an invented agenda that the model reads through an MCP server: see
-[demo/README.md](demo/README.md). A larger example of a second brain kept with Ombria, with more notes and questions to
+copy is a small git repository, and it has two invented scripts that are tools of the model, a budget in the sandbox
+and an agenda with internet: see [demo/README.md](demo/README.md). A larger example of a second brain kept with Ombria, with more notes and questions to
 try, is the companion repository [privacy_secondbrain](https://github.com/deparser/privacy_secondbrain).
 
 ![The app on the demo: the files with their level, the chat and the levels of the selected file](screenshots/overview.png)
@@ -104,15 +104,28 @@ not OpenAI-compatible are not supported yet.
 
 ## Using the chat
 
+- **Tabs.** One click on a file shows it in a preview tab (italic name) that the next click reuses; a double click or an
+  edit keeps it open. Right-click a tab for **Close** and **Close All**, also in the File menu.
 - **Change a message.** Under each of your messages, **Edit** opens it for changes and sends it again: the answers
   that followed are dropped, and the model never sees them again. **Regenerate**, under the last answer, asks for
   another answer to the same message. A message that was already replaced by a summary cannot be changed.
 - **What the model may do without asking** is the menu next to Send. *Ask before changes*: every change to a file,
-  every script, connector action that is not read-only, and git pull or commit asks first. *Auto-edit files*: `write`
-  and `edit` run without asking, the rest still asks. *Auto-allow all*: files, scripts, connector actions and git run
-  without asking. *Read-only*: nothing that changes a file or runs code. The choice lasts for the session.
+  every script and git pull or commit asks first. *Auto-edit files*: `write`
+  and `edit` run without asking, the rest still asks. *Auto-allow all*: files, scripts and git run
+  without asking, but not your tools with internet. *Read-only*: nothing that changes a file or runs code. The choice lasts for the session. In every
+  mode, when a script can read level 3 files, its output is shown to you before it goes to the model; you can allow it
+  for the session.
 - **Saved chats** can be searched (the titles and what you and the model wrote, not the results of tools) and
   renamed.
+- **Edit and Run menus.** Edit saves, undoes, copies and pastes, finds and replaces, and toggles comments. Run starts a
+  `.py`, `.sh` or `.js` file (the Run button, F5 or ⌃⌥N) in a terminal named Run, or debugs a Python file with `pdb`
+  (⌃F5): click left of a line number (or press F9) for a breakpoint, then F5 continues, F10 steps over, F11 steps into,
+  ⇧F11 steps out, F6 pauses, ⇧F5 stops and ⇧⌘F5 restarts. The file runs like any command you type: on your computer,
+  outside the sandbox, with the real data. Nothing it prints is sent to the model. The Python is the one in the
+  project's `.venv`, else `python3`; in the app's terminal `python` works too. On a Mac the F keys may need Fn.
+- **The text of the files** gets larger with ⌘+, smaller with ⌘− and back to normal with ⌘0, in the editor, in the
+  tables and in the view of the model; on a picture or a PDF the same keys zoom. The Settings menu has the fonts to
+  choose from. Both choices are kept for the next time.
 - **The counter** at the bottom right shows how much of the model's context the conversation uses and, when the
   provider reports prices, what the chat has cost, including the answers you asked for again. The limit of the model
   is known for OpenRouter models only. Past a size that you can set in Settings (60,000 tokens by default, and
@@ -133,6 +146,11 @@ Each file, or folder, has one of four levels. The level decides what the model m
 The level is set per file or folder, in the app (the Data level panel) or with `ombria --set-level 1 path/to/file`
 (the number of the level, or `auto` to go back to the default), and it is kept in `.ombria.toml` in the project folder. Without a setting, secrets are hidden, tables and databases are structure only, and the rest is masked.
 
+A script can also draw a chart of data the model cannot read: it saves an SVG or PNG in the folder named by the
+`OMBRIA_OUTPUT` environment variable, and the app shows the picture to you only. The model learns that there is
+a picture, nothing else, and the files are not kept in the project. **Open** and **Save…** give you a PNG; if you
+save it inside the project, it is set to level 1.
+
 The same file gets a different card at each level. For each kind of file, the level 2 card holds only numbers:
 
 | Kind of file | 1 Hidden | 2 Structure only | 3 Masked | 4 Clear |
@@ -150,6 +168,8 @@ The same file gets a different card at each level. For each kind of file, the le
 
 The tools follow the level:
 
+- **You are never limited by a level.** In the app you can see, search and edit files of every level, and preview
+  pictures and PDF files; the levels decide only what the model receives.
 - **Level 1:** `ls` does not list the file, `read` says that it does not exist, `grep` skips it, and scripts cannot open it.
 - **Level 2:** `ls` shows a one-line summary of the card, `read` returns the card, and `write` and `edit` refuse the file,
   because the model cannot change what it cannot see. Scripts open it only when the call works on your data, and you see
@@ -163,7 +183,8 @@ The tools follow the level:
   when no merge is needed) and `commit`. Level 1 files are never named and never committed, a level 2 file is named but
   its lines are not shown, and `log` shows no author and no file names. There is no push, no branch and no reset, and
   no git hook runs for the model: a hook is a program, and a repository can keep its hooks in a folder that the model
-  may write.
+  may write. A repository whose settings name programs has no `git` tool until you trust it (see
+  [Security](#security)).
 
 ## Examples on the demo
 
@@ -249,13 +270,14 @@ model answers:  Send the invoice to <EMAIL_1> and the transfer to <IBAN_1>.
 you see:        Send the invoice to accounts@brightwell.example.com and the transfer to GB82 WEST 1234 5698 7654 32.
 ```
 
-**Agenda, inbox and protected files.** The model reads an invented agenda, served by
-[demo/second_brain/scripts/agenda_server.py](demo/second_brain/scripts/agenda_server.py) as an MCP server, compares it
+**Agenda, inbox and protected files.** The model reads an invented agenda with a script that is one of its tools,
+[demo/second_brain/scripts/agenda.py](demo/second_brain/scripts/agenda.py), compares it
 with `CONTEXT.md` and files the captures of `1_Inbox/inbox/` with `move`, after you agree.
-The names in the agenda are masked like any other text, and adding or deleting an event asks first. `scripts/` is
+The names in the agenda are masked like any other text, and each command asks first. `scripts/` is
 listed in `[protected]`, so the model reads it but cannot change it.
 
-All the screenshots and videos are in [screenshots/](screenshots/), taken on the demo with invented data.
+All the screenshots and videos are in [screenshots/](screenshots/), taken on the demo with invented data. In the chat, the
+model's messages are replayed from a recorded conversation; the masking and the script ran for real.
 
 ## Install
 
@@ -268,13 +290,13 @@ uv run ombria-models --download     # fetches the two detector models once
 uv run ombria-app --workdir path/to/folder
 ```
 
-Without the models, the codes, phones, addresses and secrets are still masked, but **names, places and organizations are
-not**. The app and the command line say so in red. No other model is downloaded. Ombria itself connects only to
+Without the models, the codes, phones, addresses, secrets and the companies written with their legal form (`S.r.l.`,
+`Ltd`) are still masked, but **names, places and the other organizations are not**. The app and the command line say so in red. No other model is downloaded. Ombria itself connects only to
 the provider you chose (the list of models, on OpenRouter your account, and your requests), to huggingface.co when you
 ask for a download, and to
 the remote of your git repository when you press Pull, Push or Fetch in the git panel (the panel is yours: the `git`
-tool of the model cannot push). An MCP connector that you add is
-a program of its own, and the terminal panel is your own shell: what they connect to is up to them and to you.
+tool of the model cannot push). A tool of yours with internet
+is a program of its own, and the terminal panel is your own shell: what they connect to is up to them and to you.
 
 Optional parts:
 
@@ -294,7 +316,8 @@ It opens on the start screen, where you choose the folder. The application point
 again after moving the project. The Dock gives no shell environment, so save the key in the settings, or set
 `API_KEY_PATH` before installing (only that path is written in the application, never the key).
 
-The provider and the model are chosen in the settings (the gear at the bottom left). On another provider the model list
+The provider and the model are chosen in the settings (the gear at the bottom left). The model and its reasoning
+effort can also be changed under the message box of the chat. On another provider the model list
 is the one it gives, and a model name can always be typed. On OpenRouter the list holds the models that can use tools
 and have an endpoint on the zero data retention list of OpenRouter. Every request asks OpenRouter for those endpoints only, and for
 no provider that collects data; this cannot be turned off. What Ombria cannot set is in your OpenRouter account
@@ -312,7 +335,7 @@ To update, from the folder of Ombria: `git pull`, then `uv sync` with the same e
 To remove Ombria, delete:
 
 - the folder of Ombria;
-- `~/.ombria`: settings, keys, saved chats, the list of connectors, logs and findings;
+- `~/.ombria`: settings, keys, saved chats, the list of your tools, logs and findings;
 - `~/Applications/Ombria.app`, if you installed it, and its icon in the Dock;
 - the detector models (and the speech model, if you fetched it) in the cache of Hugging Face, `~/.cache/huggingface/hub`
   or where `HF_HOME` points, if nothing else uses them.
@@ -336,8 +359,6 @@ uv run ombria --workdir path/to/folder --set-level 1 1_Inbox/diary   # hide a fo
   without asking.
 - `--verbose` prints each request as it left the computer, masked, and the answer before the placeholders are put
   back.
-- The connectors have their own options (`--connectors`, `--new-connector`, `--add-connector`, `--try-connector`): see
-  [Connectors](#connectors).
 
 `uv run ombria --help` lists every option.
 
@@ -369,7 +390,7 @@ time.
 
 A path can be readable by the model and still closed to its changes. List it in a `[protected]` table: `write`, `edit`,
 `move` and `copy` refuse it, and the code that `bash` and `python` run cannot write, rename or delete it in the
-sandbox. The path keeps its level, so the model still reads it as the level says. The globs are anchored at the project
+sandbox, nor rename the folders above it. The path keeps its level, so the model still reads it as the level says. The globs are anchored at the project
 folder, like those of `[paths]`, and a folder covers what is inside it.
 
 ```toml
@@ -380,35 +401,18 @@ paths = ["scripts/**", "Makefile"]
 Use it for what you run yourself outside the sandbox, such as scripts and build files, and for the rules of the model:
 it may read and propose changes to them, but you make the change.
 
-### Connectors
+### Your own tools
 
-MCP servers are listed in `~/.ombria/mcp.json`, never in a project folder. Each entry can have a `level`:
-
-| `level` | What happens |
-|---|---|
-| `hidden` | the server is not started and offers nothing |
-| `masked` (default) | what it returns is masked like any other text |
-| `clear` | what it returns keeps its names; only the secrets are masked. For a server whose answers hold nothing private |
-
-`ombria --connectors` starts the servers and lists what each one offers, by name; the settings show the same list.
-Beyond the level, `read_only` names the tools that run without asking and `blocked` the tools that are never offered.
-`folders` is a list of paths: the server is offered only to a session whose project folder is one of them or inside
-one, so a server made for a project does not appear in the others. Only servers that run on this computer (stdio) are
-supported: the arguments of a call to a remote server would leave the computer outside the masker.
-
-To make your own, `ombria --new-connector NAME` writes a small server from a safe skeleton (fixed actions, checked
-arguments, controlled output) and protects it in `.ombria.toml`; `ombria --add-connector scripts/NAME_mcp.py` tries it
-and adds it for this project only; `ombria --try-connector` runs one action and shows its answer to you only. The
-settings do the same, in a tab of their own with a guide and recipes, and can turn a server off or remove it.
-`--connectors` and the settings also say what to check: a server offered in every project, a script the model could
-change, an action that takes a command, a path or a URL as free text, and what the code of a Python script does (a
-shell, code built while it runs, files written, a key in the code). See [docs/connectors.md](docs/connectors.md), and
-[the brief for a model](src/ombria/agent/connector_brief.md) to have a model write the actions.
+A script of the project can become a tool of the model, next to those of Ombria: select it in the tree and choose
+next to its level, open Settings → Tools, or use `ombria --add-tool scripts/report.py`. It runs in the sandbox, with no internet. With **Tool, with internet**
+(`--internet`) it runs outside, so it can update a calendar or sync a device: you see the exact command before each run,
+its folder is protected so the model cannot change the code, and what it prints is masked. Every other script is not a
+tool; if the model runs one as code, it stays in the sandbox. See [docs/tools.md](docs/tools.md).
 
 ## Security
 
 The model never runs anything. It only writes requests for tools (`ls`, `read`, `grep`, `write`, `edit`, `move`, `copy`,
-`git`, `bash`, `python`, skills and MCP connectors), and this program decides and executes them. So everything the model
+`git`, `bash`, `python`, skills and your own tools), and this program decides and executes them. So everything the model
 reads goes through the masker.
 
 Code runs in a macOS sandbox (Seatbelt, enforced by the kernel): no network and no DNS, writes only in the project, no
@@ -420,16 +424,29 @@ the levels. For the same reason the home folder, `~/Library` and the folders tha
 project: there a script could change `~/.zshrc` or add a launch agent. The rules are in
 [src/ombria/execution/sandbox.py](src/ombria/execution/sandbox.py), and each one has an escape test.
 
+A script that works on level 2 files could hide a value in anything it chooses, so the model is told little about it:
+whether it finished or failed, the kind of error (`KeyError`, without its message) and which data files it wrote, not
+their columns or their rows. A new data file needs a name written in full in the code, at most 12 for each run.
+A script that can read level 3 files could print a name in a form the masker does not recognize, such as base64, so you
+see its output, and the text of the files it wrote, before the model does. Do not send text you cannot read.
+
+A git repository can name programs in its settings and hooks, and git runs them outside the sandbox. A repository
+received from someone could use this, so the git panel lists what the repository names and stays off until you press
+**Trust this repository**. It asks again when those settings change. `core.fsmonitor` is always off.
+
+When a model that finds names is missing, nothing is sent until you accept it for that chat (on the command line, with
+`--allow-missing-models`).
+
 Changes made with `write` and `edit`, and the changes of scripts to structure-only files, can be undone while the window
 is open: the copies are kept in memory. A script can also change or delete the other files of the project, and those
 changes cannot be undone. You choose how much the model may do without asking: ask, edits, auto or read-only.
-The Flow window shows what leaves the computer.
+The Flow window draws where your data goes: what stays on the computer, what runs in the sandbox, what leaves and how.
 
-An MCP connector is a program on this computer that the model can call. It receives the real values of its arguments,
-because the placeholders are put back before the call, and what it does with them is up to the connector: add only
-connectors you trust, and give them the narrowest access their service allows (for mail, a read-only permission).
-Ombria asks before each connector action, unless you choose the mode "auto" or allow them for the session; in
-read-only mode it runs none.
+A tool of yours with internet is a program on this computer that the model can call. It runs outside the sandbox and
+receives the real values of its arguments, because the placeholders are put back before the call, and what it does with
+them is up to the script: give the internet only to scripts you trust, and give them the narrowest access their service
+allows. Ombria shows you the exact command and asks before each one, except those you chose to always allow; in read-only
+mode it runs none.
 
 What Ombria keeps on this computer, readable only by your user:
 
@@ -441,28 +458,62 @@ What Ombria keeps on this computer, readable only by your user:
   day old.
 - **The diagnostic log**, `~/.ombria/logs/app.log`: events, durations, counts, model and tool names, never a text or a
   value.
-- **The masking analysis**, only if you turn it on in Settings: where values are and what kind they are, never the text.
+- **The masking analysis**, in `~/.ombria/findings/`, unless you turn it off in Settings: where values are and what kind
+  they are, never the text. Settings can also delete what is kept.
 
 ## How good is the masking?
 
-Measured on 15 invented Italian texts (letters, a CSV, an email signature, a contract, a form in capitals, chat
-messages, typos in codes, texts with nothing to mask): 78 sensitive values, 2,741 characters in total. Mac M4, models
-on the GPU.
+Measured with the [benchmark of this repository](benchmark/README.md), which anyone can run again: invented texts of
+ours, and public datasets that the detector models do not list among their training data.
 
-| | Fully masked | Missed or partial | Characters of sensitive values left in clear | Masked by mistake | Time on a long text |
+| Texts | Sensitive values | Fully masked | Characters left in clear | Without the models | Masked in excess, per 1,000 words |
 |---|---|---|---|---|---|
-| **Ombria** (rules + the [Bastion and GLiNER](THIRD_PARTY_LICENSES.md) models) | **77 / 78** | 1 | **1.1%** | 0 | 1.6 s |
-| Ombria, rules only (no model) | 39 / 78 | 39 | 37.2% | 0 | 0.01 s |
+| Ours, used while the rules were written (19, mostly Italian) | 88 | 86 (98%) | **1.6%** | 33.0% | 0 |
+| Ours, written only to measure (21, mostly Italian) | 71 | 69 (97%) | **2.4%** | 56.6% | 2.5 |
+| [NYM](https://huggingface.co/datasets/Wismut/nym-pii-multilingual-data), Italian (500) | 2,534 | 2,419 (95%) | **2.9%** (2.2 to 3.7) | 54.5% | 4.5 |
+| [NYM](https://huggingface.co/datasets/Wismut/nym-pii-multilingual-data), English (500) | 1,825 | 1,686 (92%) | **5.0%** (4.1 to 6.0) | 76.4% | 9.6 |
+
+"Characters left in clear" is the share of the letters and digits of the sensitive values that the model would see; in
+brackets, the 95% interval. It counts the types of value that Ombria says it masks. NYM also labels dates, times,
+countries and user names, which Ombria does not look for, and customer or employee numbers, which it masks only after the
+words that announce them: counting those too, the share is 12.0% in Italian and 13.9% in English.
+
+[RedactionBench](https://huggingface.co/datasets/RedactionBench/RedactionBench) has 200 English documents marked by
+hand, half of them real public ones, and a score of its own, from 0 to 1, that also counts what is masked in excess:
+
+| | R-Score |
+|---|---|
+| OpenAI Privacy Filter | 0.533 |
+| Fastino GLiNER2 PII | 0.445 |
+| **Ombria** | **0.438** |
+| NVIDIA GLiNER PII | 0.339 |
+| GLiNER multi PII (one of the two models that Ombria uses), alone | 0.309 |
+| Ombria, rules only | 0.277 |
+
+The other rows come from the [public ranking](https://huggingface.co/datasets/RedactionBench/RedactionBench#leaderboard-44-models)
+of 44 models, read on 2026-12-24, where Ombria would be 13th; the best is a large cloud model, at 0.832. The ranking
+sets the threshold of each model for the best result on these documents, while Ombria ran as you install it.
 
 What the numbers say, and what they do not:
 
-- **The models matter.** The rules alone mask half of the values; with the two models on top, 77 of 78.
-- **It is slower.** Two models cost about 1.6 s for 2,700 characters, and they take about 14 s to load. Files are
-  masked when the chat reads them, never in advance.
-- **The texts were written by us**, and the rules were tuned on the same texts, so the figures are optimistic. 78
-  values is a small sample. Treat them as an indication, not as a guarantee on your own data.
-
-The benchmark scripts and the texts are not part of this repository, so these figures cannot be reproduced from here.
+- **It is not complete.** On the NYM texts, which we did not write, 3% to 5% of the sensitive characters stay in clear.
+  Treat the masking as a strong reduction, not as a guarantee, and give level 1 or 2 to what must never leave.
+- **Many internal codes pass.** In RedactionBench Ombria masks 63% of what must be hidden. What it leaves is mostly case,
+  account and employee numbers, session tokens in logs, and some American addresses.
+- **Strong:** in NYM, 98% of the names of people and about 98% or more of emails, phones, IBANs and birth dates are fully
+  masked.
+- **Weak:** companies named after several people with no legal form (`Harper, Clarke and Gregory`) are often masked only
+  in part: 90% of the Italian companies and 68% of the English ones are fully masked. So are 17 plates of 26 in Italian and
+  10 of 16 in English: a plate needs a word near it that says what it is. Postal codes and house numbers far from
+  their street can pass.
+- **It also masks too much:** offices and services written like names (`Ufficio doganale`, `airport hotel`). In NYM part of
+  this count is right, where the dataset has no label for a real name.
+- **The models matter.** The rules alone recognize codes, emails, phones and the companies written
+  with their legal form, but almost no name or place.
+- **It is slower.** Two models cost 1 to 2 s for 2,700 characters on a Mac M4, and they take about 14 s to load. The
+  window analyzes the files of the project in the background, so that they are ready when the chat reads them.
+- **All these texts are invented** or public. The figures on your own data can be different: the benchmark page lists
+  the [limits](benchmark/README.md#limits) of each set.
 
 ## Known limits
 
@@ -471,8 +522,18 @@ The benchmark scripts and the texts are not part of this repository, so these fi
 - **Dates are not always private.** A date can be taken for a birth date, and cut badly: in the demo, the title
   `# Current context (2026-12-20)` becomes `# Current context (2026<BIRTH_DATE_1>`. Safe, but the text is wrong
   for the model.
+- **Internal codes.** A customer, case, policy or employee number has no shape of its own: it is masked only right after
+  the words that announce it (`customer number`, `matricola`), and can pass in a table or a log.
 - **Over-masking.** Shop names and places that are not private are masked as a whole (`Gym Lakeview Fit`, `Lisbon`).
-- **Without the models** the names, places and organizations are not masked (see [Install](#install)).
+- **Without the models** the names, the places and most organizations are not masked (see [Install](#install)). Ombria asks
+  before it sends anything in that state.
+- **Altered text.** The masker does not recognize a name that is encoded (base64) or has signs between its letters. You
+  see the output of a script before it leaves, but if you allow it for the session, or use `--yes`, nobody looks.
+- **Scripts on level 2 files** can still tell the model a little: whether they failed, with which kind of error, and
+  which of the files named in the code they wrote. A script made on purpose can use this to pass a few bits for each
+  run. Read the scripts you allow.
+- **Files written by scripts** are treated with more care only until the window closes: later they follow their level
+  like any other file, so the model can see the column names of a table that a script made.
 - **Names of hidden files.** A script cannot read a level 1 file, but a script that lists its folder can print its
   name. Give a hidden file a name that tells nothing.
 - **System folders.** The sandbox lets scripts read what they need to run: the folders of macOS (such as `/System` and
@@ -508,7 +569,7 @@ it at your own risk.
 - Requests are charged to your account at the provider, and one message can make several of them: up to 10 rounds of
   tools with the default settings, then Ombria asks before it goes on. Set a credit limit on your key at the provider.
   The authors pay and refund nothing.
-- OpenRouter and the other providers, the model providers, the MCP connectors you add, the models downloaded from huggingface.co and the
+- OpenRouter and the other providers, the model providers, the services your own tools talk to, the models downloaded from huggingface.co and the
   libraries Ombria uses are third parties: their behaviour, policies, licenses and charges are theirs.
 - Ombria sends nothing to its authors: no telemetry and no account. The authors never see your data; you decide what is
   sent, and to which model.

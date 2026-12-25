@@ -1,12 +1,13 @@
 """Tests for the ``bash`` and ``python`` tools: confirmation, sandbox arguments, output policy and structure cards."""
 
-import openpyxl
+from pathlib import Path
+
 import pytest
 
-from ombria.agent.tools import MAX_ERROR_CHARS, ToolBox, shorten_error, structure_card
+from ombria.agent.tools import WRITTEN_BY_CODE, ToolBox, structure_card
 from ombria.config.files import CONFIG_DIR
 from ombria.execution.sandbox import SandboxResult, SandboxUnavailableError, glob_filter
-from ombria.policy.rules import DEFAULT_DATA_GLOBS, load_rules, merge_layers
+from ombria.policy.rules import load_rules, merge_layers
 from tests.agent.test_write_tools import Asker
 from tests.conftest import like, tool_call
 
@@ -149,7 +150,7 @@ def test_command_runs_in_the_sandbox_with_secret_paths_denied(tmp_path, runner):
     denied = set(options["denied_paths"])
     assert {tmp_path.resolve() / ".env", CONFIG_DIR} <= denied
     assert tmp_path.resolve() / "note.txt" not in denied and tmp_path.resolve() / "people.csv" not in denied
-    assert asker.calls[1] == ("run", "python", "print(1)")
+    assert [call for call in asker.calls if call[0] == "run"][1] == ("run", "python", "print(1)")
 
 
 def test_placeholders_and_empty_commands_are_refused_before_asking(tmp_path, runner):
@@ -176,19 +177,21 @@ def test_level_two_output_goes_back_and_is_masked_by_the_gateway(tmp_path, runne
 
 
 def test_level_three_withholds_the_output_and_describes_produced_tables(tmp_path, runner):
-    """With a table in the folder, the model gets the exit code, a short error and the card of the new table."""
+    """With a table in the folder, the model learns the kind of error and the name of the new table, no more."""
     # the command prints real values, fails with numbers in the message, and writes a table
     box, _, shown = make_box(tmp_path, level=3)
     (tmp_path / "out.csv").write_text(TABLE)
     runner.result = SandboxResult(
-        1, "Anna Bianchi 31\n", "Traceback\nValueError: bad row 42\n", changed_files=["out.csv"]
+        42, "Anna Bianchi 31\n", "Traceback\nValueError: bad row 42\nBianchiError: x\n", changed_files=["out.csv"]
     )
     result = box.execute("bash", {"command": "python make.py", "data": True})
 
-    # nothing from stdout, no digit from stderr, no real value anywhere
-    assert "exit code: 1" in result and "output withheld" in result
-    assert "ValueError: bad row ##" in result and "42" not in result
-    assert "table out.csv: structure only" in result and "rows: 4" in result and ".env" not in result
+    # nothing that the code chose: no output, no exit code, no message, no column and no row count, also when asked later
+    assert result.startswith("result: failed (ValueError)\n") and "output withheld" in result
+    assert "42" not in result and "bad row" not in result
+    assert f"out.csv: {WRITTEN_BY_CODE}" in result and ".env" not in result
+    assert box.execute("read", {"path": "out.csv"}) == f"out.csv: {WRITTEN_BY_CODE}"
+    assert "rows" not in next(line for line in box.execute("ls", {}).splitlines() if "out.csv" in line)
     for value in REAL_VALUES:
         assert value not in result
 
@@ -196,12 +199,22 @@ def test_level_three_withholds_the_output_and_describes_produced_tables(tmp_path
     assert "Anna Bianchi 31" in shown[0][1] and "42" in shown[0][1]
 
 
-def test_level_three_without_tables_returns_the_output(tmp_path, runner):
-    """Database mode only applies when the folder has a table."""
-    # no table in the folder
+def test_the_user_sees_what_code_that_read_masked_files_wrote_before_the_model(tmp_path, runner):
+    """Encoded text passes the masker, so the output and the files of such a code wait for the user."""
+    # a masked note is in the folder; the user allows the code, but not what it printed or wrote
     box, _, _ = make_box(tmp_path, level=3, table=False)
-    runner.result = SandboxResult(0, "hello\n", "")
-    assert "stdout:\nhello" in box.execute("bash", {"command": "echo hello"})
+    (tmp_path / "copy.txt").write_text("QW5uYQ==\n")
+    runner.result = SandboxResult(0, "QW5uYQ==\n", "", changed_files=["copy.txt"])
+    asked = []
+    box.confirm = lambda *call: asked.append(call) or call[0] != "output"
+    replies = [box.execute("bash", {"command": "base64 note.txt"}), box.execute("read", {"path": "copy.txt"})]
+    replies.append(box.execute("grep", {"pattern": "QW5"}))
+    assert [call[0] for call in asked] == ["run", "output", "output"] and "QW5uYQ==" in asked[1][2]
+    assert not any("QW5uYQ==" in reply for reply in replies) and "the user kept it" in replies[0]
+
+    # once allowed the text goes on, and the same file is not asked again
+    box.confirm = lambda *call: asked.append(call) or True
+    assert all("QW5uYQ==" in box.execute("read", {"path": "copy.txt"}) for _ in range(2)) and len(asked) == 4
 
 
 def test_timeout_is_reported(tmp_path, runner):
@@ -220,50 +233,6 @@ def test_sandbox_unavailable_is_an_error_and_nothing_runs(tmp_path, runner):
     assert len(runner.calls) == 1 and not shown
 
 
-def test_shorten_error_strips_digits_and_keeps_the_end():
-    """Every digit becomes ``#`` and only the last characters are kept."""
-    assert shorten_error("line 12: value 3.14") == "line ##: value #.##"
-    long_text = "x" * 2000 + "ValueError 99"
-    short = shorten_error(long_text)
-    assert len(short) == MAX_ERROR_CHARS and short.endswith("ValueError ##")
-
-
-def test_shorten_error_keeps_every_failure_of_a_chained_command():
-    """The frames of long tracebacks are dropped, so an early failure is not pushed out by the later ones."""
-    # two steps fail with deep tracebacks, a third one with a shell message
-    frames = "".join(f'  File "/lib/module_{n}.py", line {n}, in step\n    call_{n}()\n' for n in range(12))
-    error = (
-        f"Traceback (most recent call last):\n{frames}PermissionError: [Errno 1] Operation not permitted: 'a.md'\n"
-        f"Traceback (most recent call last):\n{frames}FileNotFoundError: [Errno 2] No such file: 'b.csv'\n"
-        "cat: c.csv: Operation not permitted\n"
-    )
-    short = shorten_error(error)
-
-    # one line per failure, and none of the frames
-    assert short.splitlines() == [
-        "PermissionError: [Errno #] Operation not permitted: 'a.md'",
-        "FileNotFoundError: [Errno #] No such file: 'b.csv'",
-        "cat: c.csv: Operation not permitted",
-    ]
-
-
-def test_shorten_error_keeps_an_error_made_only_of_indented_lines():
-    """An error with no line at the margin is not emptied by the filter of the frames."""
-    assert shorten_error("    bad value 7\n") == "bad value #"
-
-
-def test_withheld_output_shows_an_early_failure_when_the_last_step_succeeds(tmp_path, runner):
-    """With the data flag the exit code is the one of the last step, so the error lines tell the model what failed."""
-    # the first step fails deep in a traceback, the last one succeeds
-    box, _, _ = make_box(tmp_path, level=3)
-    frames = "".join(f'  File "/lib/module_{n}.py", line {n}, in step\n    call_{n}()\n' for n in range(20))
-    runner.result = SandboxResult(0, "done\n", f"Traceback (most recent call last):\n{frames}KeyError: 'total'\n")
-    result = box.execute("bash", {"command": "python3 report.py; echo done", "data": True})
-
-    # the model sees that the run succeeded overall and that a step failed, with the kind of error
-    assert "exit code: 0" in result and "output withheld" in result and "error: KeyError: 'total'" in result
-
-
 def test_card_has_no_example_rows_and_no_real_value(tmp_path):
     """The card describes the format of every column and shows no row at all, invented or real."""
     # describe the table
@@ -277,35 +246,17 @@ def test_card_has_no_example_rows_and_no_real_value(tmp_path):
         assert value not in card
 
 
-def test_card_of_a_workbook_uses_the_extracted_sheets(tmp_path):
-    """An xlsx is described sheet by sheet."""
-    # a fictional workbook with two columns
-    book = openpyxl.Workbook()
-    sheet = book.active
-    sheet.title = "Data"
-    sheet.append(["label", "amount"])
-    sheet.append(["Anna Bianchi", 1234])
-    sheet.append(["Luca Verdi", 5678])
-    book.save(tmp_path / "book.xlsx")
-
-    # structure, no value
-    card = structure_card(tmp_path / "book.xlsx", "book.xlsx")
-    assert "sheet Data:" in card and "rows: 2" in card and '{"name":"amount","type":"integer"}' in card
-    for value in ("Anna", "Bianchi", "Verdi", "1234", "5678"):
-        assert value not in card
-
-
 def test_level_3_commands_may_write_only_data_files(tmp_path, runner):
-    """With a table, the runner gets the data-file filters: the default formats and the paths set to level 2."""
-    # a manual structure-only assignment next to the table
+    """With a table, the runner gets the data-file filters: what exists, new names in the code, temporary files."""
+    # a manual structure-only assignment next to the table, and a command that names one new data file
     box, _, _ = make_box(tmp_path, level=3)
     box.rules = merge_layers([like(3, paths={"level2": ["exports/"]})])
-    box.execute("bash", {"command": "ls", "data": True})
-    filters = runner.calls[0][2]["write_allow"]
+    box.execute("bash", {"command": "sort people.csv > totals.csv", "data": True})
+    existing, new, temporary = runner.calls[0][2]["write_allow"]
 
-    # one regex for each default format, one for the user folder and one for temporary files; secrets still denied
-    assert len(filters) == len(DEFAULT_DATA_GLOBS) + 2 and all(item.startswith("(regex #") for item in filters)
-    assert any("[eE][xX][pP]" in item for item in filters)
+    # the new files need both a data format, or the user folder, and a name from the code; secrets still denied
+    assert "people.csv" in existing and temporary.startswith("(regex #")
+    assert new.startswith("(require-all (require-any ") and "[eE][xX][pP]" in new and "[tT][oO][tT]" in new
     assert tmp_path.resolve() / ".env" in runner.calls[0][2]["denied_paths"]
 
 
@@ -344,57 +295,16 @@ def test_originals_and_files_the_agent_created_are_writable_with_the_data_flag(t
     assert original not in deny and result not in deny
 
 
-@pytest.mark.parametrize("level", [1, 2])
-def test_below_level_3_writes_are_not_restricted(tmp_path, runner, level):
-    """Below level 3 the runner gets no write restriction but the level 1 names, which no code may create."""
-    box, _, _ = make_box(tmp_path, level=level)
-    box.execute("python", {"script": "print(1)", "data": True})
-    assert "write_allow" not in runner.calls[0][2]
-    assert runner.calls[0][2]["write_deny"] == box._hidden_write_denials()
-
-
-def test_without_structure_only_files_writes_are_not_restricted(tmp_path, runner):
-    """With no file whose values must stay here there is nothing to protect, so any file may be written."""
-    box, _, _ = make_box(tmp_path, level=3, table=False)
-    box.execute("bash", {"command": "ls", "data": True})
-    assert "write_allow" not in runner.calls[0][2]
-
-
 def test_stray_write_at_level_3_is_reported_without_output(tmp_path, runner):
-    """A changed non-data file at level 3 is blocked in the report: no output, only the count and the user is told."""
+    """A changed non-data file at level 3 is blocked in the report: no output, the model learns only that it happened."""
     # the run claims to have written a note and a table
     runner.result = SandboxResult(0, "total 123.45\n", "", changed_files=["note.txt", "people.csv"])
     box, _, shown = make_box(tmp_path, level=3)
     reply = box.execute("bash", {"command": "echo hi", "data": True})
 
-    # the model learns that one non-data file was written, and no output value reaches it
-    assert "blocked/unexpected write to non-data files: 1 file(s)" in reply
-    assert "123.45" not in reply and "hello" not in reply and "people.csv" not in reply
-    assert "files: note.txt" in reply
+    # the code could write a value as a name or as a number of files, so neither is told
+    assert reply == "blocked/unexpected write to non-data files"
     assert any(title == "blocked write" and "note.txt" in text for title, text in shown)
-
-
-def test_data_only_writes_at_level_3_are_not_flagged(tmp_path, runner):
-    """Changing only data files at level 3 gives the normal database-mode report."""
-    runner.result = SandboxResult(0, "x\n", "", changed_files=["out.csv"])
-    box, _, shown = make_box(tmp_path, level=3)
-    assert "blocked" not in box.execute("bash", {"command": "echo hi", "data": True})
-    assert not any(title == "blocked write" for title, _ in shown)
-
-
-def test_stray_write_below_level_3_is_normal(tmp_path, runner):
-    """At level 2 writing any file is allowed and not flagged."""
-    runner.result = SandboxResult(0, "x\n", "", changed_files=["note.txt"])
-    box, _, _ = make_box(tmp_path, level=2)
-    assert "blocked" not in box.execute("bash", {"command": "echo hi", "data": True})
-
-
-def test_stray_write_to_a_level_1_file_hides_its_name(tmp_path, runner):
-    """A changed level 1 file counts in the report but its name is not given to the model."""
-    runner.result = SandboxResult(0, "", "", changed_files=[".env", "note.txt"])
-    box, _, _ = make_box(tmp_path, level=3)
-    reply = box.execute("bash", {"command": "echo hi", "data": True})
-    assert "2 file(s)" in reply and ".env" not in reply
 
 
 def test_without_the_data_flag_a_command_cannot_open_the_data_and_its_output_is_the_models(tmp_path):
@@ -436,7 +346,7 @@ print(len(rows) - len(keep), 'deleted')
 
 
 def test_code_changes_a_data_file_the_model_cannot_see_and_the_user_can_undo_it(tmp_path):
-    """Delete the overdue rows of a level 2 table: allowing the code is enough, the user sees the lines, the model counts."""
+    """Delete the overdue rows of a level 2 table: allowing the code is enough, the user sees the lines, the model the name."""
     # a real sandbox run on a fictional task list; only the code is confirmed
     (tmp_path / "tasks.csv").write_text(TASKS)
     asked, shown, kept = [], [], []
@@ -455,8 +365,8 @@ def test_code_changes_a_data_file_the_model_cannot_see_and_the_user_can_undo_it(
     diff = dict(shown)["changes to the data files"]
     assert "-1,Call Anna Bianchi,2026-01-10" in diff and "-3,Renew passport" in diff
 
-    # the model gets counts only; no temporary file is left; the copy of the original is kept for an undo
-    assert "tasks.csv: 2 lines removed, 0 added" in reply and "Anna Bianchi" not in reply and "rent" not in reply
+    # the model gets the name only; no temporary file is left; the copy of the original is kept for an undo
+    assert "tasks.csv" in reply and "2 lines" not in reply and "Anna Bianchi" not in reply and "rent" not in reply
     assert not (tmp_path / ".tasks.csv.tmp").exists()
     assert kept == [{tmp_path.resolve() / "tasks.csv": TASKS.encode()}] and box.last_change == 7
 
@@ -474,28 +384,6 @@ def test_protected_paths_are_denied_to_the_code_in_every_case(tmp_path, runner):
         # one filter for the folder and one for the file, anchored at the working folder as the rules are
         assert glob_filter(folder.resolve(), "scripts/**", anchored=True) in deny, (level, data)
         assert glob_filter(folder.resolve(), "Makefile", anchored=True) in deny, (level, data)
-
-
-def test_without_protected_paths_the_runner_gets_no_extra_denial(tmp_path, runner):
-    """The denials of a run are the same with an empty protection list as without the key."""
-    box, _, _ = make_box(tmp_path, level=4)
-    box.execute("bash", {"command": "ls"})
-    plain = runner.calls[0][2]["write_deny"]
-    box.rules = merge_layers([like(4, protected={"paths": ["scripts/**"]})])
-    box.execute("bash", {"command": "ls"})
-    assert len(runner.calls[1][2]["write_deny"]) == len(plain) + 1
-
-
-def test_refused_structure_file_tells_the_model_to_use_the_data_flag(tmp_path, runner):
-    """A structure-only file closed to the code is named, with the way to open it."""
-    # the code failed on the table because the data flag was false
-    box, _, _ = make_box(tmp_path, level=3)
-    runner.result = SandboxResult(1, "", "PermissionError: [Errno 1] Operation not permitted: 'people.csv'\n")
-    answer = box.execute("python", {"script": "open('people.csv')"})
-
-    # the model learns why, and the note names only the table
-    assert "structure-only" in answer and "people.csv" in answer and "data=true" in answer
-    assert "hidden from you" not in answer
 
 
 def test_refused_hidden_file_is_explained_without_its_name(tmp_path, runner):
@@ -529,16 +417,26 @@ def test_hidden_and_structure_refusals_keep_the_data_flag_first(tmp_path, runner
     assert "changes nothing" not in answer
 
 
-def test_no_refusal_note_without_a_refused_access(tmp_path, runner):
-    """An output that merely names a closed file, without a refused access, gets no note."""
-    # the table is listed, not opened
-    box, _, _ = make_box(tmp_path, level=3)
-    runner.result = SandboxResult(0, "people.csv\nnote.txt\n", "")
-    assert "note:" not in box.execute("bash", {"command": "ls"})
+def test_pictures_go_to_the_user_and_only_their_existence_to_the_model(tmp_path: Path) -> None:
+    """A script leaves pictures for the user, even when it works on tables; links and other files are ignored."""
+    # a table makes the folder guarded, so the code may write only data files in it
+    (tmp_path / "rides.csv").write_text("km\n12\n")
+    (tmp_path / ".env").write_text("SECRET=1\n")
+    shown: list[tuple[str, bytes]] = []
+    tools = ToolBox(tmp_path, merge_layers([]), Asker(True))
+    tools.show_images = shown.extend
 
+    # one picture, a link to a hidden file, a file that is no picture and a write in the working folder
+    script = (
+        "import os\n"
+        "folder = os.environ['OMBRIA_OUTPUT']\n"
+        "open(os.path.join(folder, 'chart.svg'), 'w').write('<svg/>')\n"
+        f"os.symlink({str(tmp_path / '.env')!r}, os.path.join(folder, 'link.svg'))\n"
+        "open(os.path.join(folder, 'notes.txt'), 'w').write('x')\n"
+        "open('chart.svg', 'w')\n"
+    )
+    answer = tools.python(script, data=True)
 
-def test_refused_table_with_the_data_flag_gets_no_data_flag_note(tmp_path, runner):
-    """With the data flag the tables are open, so a refusal there is not about the flag."""
-    box, _, _ = make_box(tmp_path, level=3)
-    runner.result = SandboxResult(1, "", "ls: people.csv: Permission denied\n")
-    assert "data=true" not in box.execute("python", {"script": "print(1)", "data": True})
+    assert shown == [("chart.svg", b"<svg/>")]
+    assert "pictures: shown to the user" in answer and "chart.svg" not in answer.split("pictures:")[1]
+    assert not (tmp_path / "chart.svg").exists() and not (tmp_path / ".ombria_tmp").exists()

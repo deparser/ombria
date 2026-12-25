@@ -2,6 +2,7 @@
 
 import argparse
 import dataclasses
+import functools
 import json
 import os
 import sys
@@ -9,19 +10,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TextIO
 
-from ombria.agent.connectors import (
-    ConnectorError,
-    connector_command,
-    connectors_config_path,
-    new_connector,
-    probe_connector,
-    protect_connector,
-    save_connector,
-    script_entry,
-    shared_connectors,
-    try_connector_action,
-)
 from ombria.agent.providers import BASE_URL_ENV, SetupError, load_provider_key
+from ombria.agent.scripts import ToolScriptError, add_tool, describe_user_tools, is_allowed, remove_tool
 from ombria.agent.settings import PROVIDER_ENV, Settings, load_settings, save_settings
 from ombria.core.config import migrate_legacy_key
 from ombria.core.execution import UnsafeWorkdirError, check_workdir
@@ -83,34 +73,29 @@ def build_parser() -> argparse.ArgumentParser:
         "the assignment, and exit",
     )
     parser.add_argument(
-        "--connectors",
-        action="store_true",
-        help="start the MCP servers of ~/.ombria/mcp.json, list what each one offers and what to check, and exit; "
-        "no result is shown",
+        "--tools", action="store_true", help="list the scripts of the workdir that are tools of the model, then exit"
     )
     parser.add_argument(
-        "--new-connector",
-        metavar="NAME",
-        help="create scripts/NAME_mcp.py in the workdir, a small MCP server made from a safe skeleton, protect it from "
-        "the model in .ombria.toml, and exit",
-    )
-    parser.add_argument(
-        "--add-connector",
+        "--add-tool",
         metavar="SCRIPT",
-        help="start a script of the workdir as an MCP server, show its tools, protect it and add it to "
-        "~/.ombria/mcp.json, offered only in the workdir, and exit",
+        help="make a script of the workdir a tool of the model, run in the sandbox unless --internet is given",
     )
     parser.add_argument(
-        "--try-connector",
-        nargs="+",
-        metavar=("SCRIPT", "ACTION"),
-        help="run one action of a script of the workdir as an MCP server, with its arguments as a JSON object after "
-        "the action, print the answer here and exit; nothing is sent to the model",
+        "--internet",
+        action="store_true",
+        help="with --add-tool: run it outside the sandbox, with the network, and protect its folder from the model",
     )
+    parser.add_argument("--remove-tool", metavar="SCRIPT", help="make a script an ordinary file again")
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="let the model write and edit files and run commands without asking for confirmation",
+        help="let the model write and edit files, run commands and read their output without asking for confirmation; "
+        "a tool of yours with internet still asks",
+    )
+    parser.add_argument(
+        "--allow-missing-models",
+        action="store_true",
+        help="send messages even when the models that find names are not installed: names then leave in clear",
     )
     parser.add_argument("--verbose", action="store_true", help="show exactly what is sent and received")
     return parser
@@ -128,163 +113,73 @@ def resolve_rules(args: argparse.Namespace) -> Rules:
     return load_rules(Path(args.workdir))
 
 
-def list_connectors(out: TextIO, root: Path | None = None) -> int:
+def change_tools(args: argparse.Namespace, out: TextIO) -> int:
     """
-    Start the MCP servers of the user and print what each one offers: names only, never a description or a result.
+    Make a script a tool, or an ordinary file again, then list the tools of the user.
 
-    :param out: where to print
-    :param root: the working folder, whose rules are also checked for the scripts of the servers
-    :return: 0 when every server is ready, set to hidden or off, 1 when one did not start
+    :param args: the parsed command line arguments
+    :param out: where to write
+    :return: the exit code
     """
-    # without a configuration there is nothing to start
-    servers = shared_connectors()
-    if servers is None:
-        print(f"no MCP servers: add them to {connectors_config_path()}", file=out)
-        return 0
-
-    # one line per server with its level, then one per tool, saying whether the user is asked first
-    code = 0
-    level_names = {1: "hidden", 3: "masked", 4: "clear"}
-    for row in servers.describe(roots=(root.resolve(),) if root is not None else ()):
-        level = level_names.get(row["level"], "not valid")
-        scope = f"  only in {row['folders']} folder(s)" if row["folders"] else ""
-        print(f"{row['server']}  level {level}  {row['status']}{scope}", file=out)
-        print(f"  runs: {row['command']}", file=out)
-        for tool in row["tools"]:
-            print(f"  {tool['name']}  {'reads' if tool['read_only'] else 'asks first'}", file=out)
-        for warning in row["warnings"]:
-            print(f"  check: {warning}", file=out)
-        code = 1 if row["status"] == "failed" else code
-    return code
-
-
-def create_connector(root: Path, name: str, out: TextIO) -> int:
-    """
-    Create a small MCP server in the project from the safe skeleton, protect it, and say what to do next.
-
-    :param root: the project
-    :param name: the name of the server
-    :param out: where to print
-    :return: 0 when it was created, 1 otherwise
-    """
-    # the file is created and protected; nothing is started and nothing is added to mcp.json yet
+    # change first, then show the list as it is now
+    root = Path(args.workdir).resolve()
     try:
-        script = new_connector(root.resolve(), name)
-    except (ConnectorError, RulesError) as error:
+        if args.add_tool is not None:
+            for glob in add_tool(root, args.add_tool, args.internet):
+                print(f"protected {glob}: the model can read it but not change it", file=out)
+        if args.remove_tool is not None:
+            remove_tool(root, args.remove_tool)
+    except (ToolScriptError, RulesError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    relative = script.relative_to(root.resolve()).as_posix()
-    print(f"created {relative}, protected in .ombria.toml: the model can read it but not change it", file=out)
-    print(
-        f"next: write its actions (read the rules at the top of the file), then: ombria --add-connector {relative}",
-        file=out,
-    )
+    rows = describe_user_tools(root)
+    if not rows:
+        print("no tool of yours: the model has only the tools of Ombria", file=out)
+    for row in rows:
+        where = f"with internet, run by {row['program']}" if row["internet"] else "in the sandbox"
+        print(f"{row['path']}  {where}", file=out)
+        for command in row["commands"]:
+            print(f"  without asking: {command}", file=out)
+        if row["problem"]:
+            print(f"  does not run: {row['problem']}", file=out)
     return 0
 
 
-def add_connector(root: Path, script_path: str, out: TextIO) -> int:
+def confirm_action(root: Path, always: bool, action: str, path: str, preview: str) -> bool:
     """
-    Start a script of the project as an MCP server, show what it offers, protect it and add it to the configuration.
+    Answer for the user when the user already said yes, else ask on the terminal.
 
-    :param root: the project, the only folder where the server is offered
-    :param script_path: the script, relative to the project or absolute
-    :param out: where to print
-    :return: 0 when it was added, 1 otherwise
+    :param root: the working folder
+    :param always: the option ``--yes``
+    :param action: the action, as in :func:`confirm_on_terminal`
+    :param path: what it is about
+    :param preview: what the user sees
+    :return: True when it may go on
     """
-    # the script must be a file of the project, so it can be protected there
-    root = root.resolve()
-    script = (root / script_path).resolve()
-    if not script.is_file() or not script.is_relative_to(root):
-        print(f"error: not a file of {root}: {script_path}", file=sys.stderr)
-        return 1
-
-    # protect it first, then try it: a server that does not start is not added
-    entry = script_entry(script, root)
-    try:
-        protect_connector(entry, root)
-        trial = probe_connector(entry)
-    except (ConnectorError, RulesError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    if trial["status"] != "ready":
-        print("error: the server did not start: run the script by hand to see why", file=sys.stderr)
-        return 1
-
-    # the name is the one of the file, without the suffix that new-connector adds
-    name = script.stem.removesuffix("_mcp").replace("_", "-") or "connector"
-    try:
-        save_connector(name, entry)
-    except ConnectorError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    print(f"added {name} to {connectors_config_path()}, offered only in {root.name}, results masked", file=out)
-    print(f"  runs: {connector_command(entry)}", file=out)
-    for tool in trial["tools"]:
-        print(f"  {name}__{tool['name']}  {'reads' if tool['read_only'] else 'asks first'}", file=out)
-    for warning in trial["warnings"]:
-        print(f"  check: {warning}", file=out)
-    return 0
-
-
-def try_connector(root: Path, values: Sequence[str], out: TextIO) -> int:
-    """
-    Run one action of a script of the project with the arguments typed by the user, and print the answer.
-
-    The answer stays on this terminal: nothing is sent to the model. An action that is not read-only does what it
-    does, so the user is asked first.
-
-    :param root: the project
-    :param values: the script, the action, and optionally the arguments as a JSON object
-    :param out: where to print
-    :return: 0 when the action answered, 1 otherwise
-    """
-    # read the script, the action and the arguments
-    if len(values) not in (2, 3):
-        print("error: give the script, the action and optionally the arguments as JSON", file=sys.stderr)
-        return 1
-    root = root.resolve()
-    script = (root / values[0]).resolve()
-    if not script.is_file() or not script.is_relative_to(root):
-        print(f"error: not a file of {root}: {values[0]}", file=sys.stderr)
-        return 1
-    try:
-        arguments = json.loads(values[2]) if len(values) == 3 else {}
-    except ValueError:
-        arguments = None
-    if not isinstance(arguments, dict):
-        print('error: the arguments are a JSON object, such as \'{"day": "2030-01-31"}\'', file=sys.stderr)
-        return 1
-
-    # an action that changes something runs only after a yes
-    entry = script_entry(script, root)
-    tools = {tool["name"]: tool for tool in probe_connector(entry)["tools"]}
-    tool = tools.get(values[1])
-    if tool is not None and not tool["read_only"]:
-        answer = input(f"{values[1]} may change something: run it for real? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            return 1
-
-    # the answer, or the error, as the model would get it before masking
-    result = try_connector_action(entry, values[1], arguments)
-    print(result["text"], file=out if result["ok"] else sys.stderr)
-    return 0 if result["ok"] else 1
+    # a tool with internet leaves the sandbox, so --yes is not enough: only its own commands are remembered
+    if action == "tool":
+        return is_allowed(root, path) or confirm_on_terminal("run", "outside the sandbox", preview)
+    return always or confirm_on_terminal(action, path, preview)
 
 
 def confirm_on_terminal(action: str, path: str, preview: str) -> bool:
     """
     Ask the user on the terminal to confirm a change or a command. The preview is in clear text and stays on this computer.
 
-    :param action: ``create``, ``overwrite``, ``edit`` or ``run``
+    :param action: ``create``, ``overwrite``, ``edit``, ``run`` or ``output``
     :param path: the file, relative to the working folder, or the tool that runs the code
-    :param preview: a short diff of the change, or the code to run
+    :param preview: a short diff of the change, the code to run, or the output that would go to the model
     :return: True only when the user answers yes; no answer means no
     """
     # show the change on the standard error, which is never sent to the model
-    print(f"--- the model wants to {action} {path} ---\n{preview}", file=sys.stderr)
+    title = (
+        f"send to the model what code wrote ({path})?" if action == "output" else f"the model wants to {action} {path}"
+    )
+    print(f"--- {title} ---\n{preview}", file=sys.stderr)
 
     # the default is no, also when there is no terminal to answer on
     try:
-        return input("apply this change? [y/N] ").strip().lower() in ("y", "yes")
+        return input("allow? [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
@@ -336,12 +231,15 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         client,
         settings.model,
         settings.effort,
-        (lambda *_: True) if args.yes else confirm_on_terminal,
+        functools.partial(confirm_action, Path(args.workdir), args.yes),
         show_on_terminal,
         provider=provider,
     )
     settings.apply(gateway)
     gateway.effort = args.effort or gateway.effort
+
+    # without the models that find names nothing is sent, unless this run says so
+    gateway.ask_unmasked = lambda _: args.allow_missing_models
     return gateway
 
 
@@ -464,17 +362,9 @@ def main(
             return 1
         return 0
 
-    # listing the connectors needs no key either: it starts the servers and asks them what they offer
-    if args.connectors:
-        return list_connectors(out, Path(args.workdir))
-
-    # making and adding a connector change only the project file, a new script and ~/.ombria/mcp.json
-    if args.new_connector is not None:
-        return create_connector(Path(args.workdir), args.new_connector, out)
-    if args.add_connector is not None:
-        return add_connector(Path(args.workdir), args.add_connector, out)
-    if args.try_connector is not None:
-        return try_connector(Path(args.workdir), args.try_connector, out)
+    # the list of the tools is local too
+    if args.tools or args.add_tool is not None or args.remove_tool is not None:
+        return change_tools(args, out)
 
     # setting a level edits the project file only, with no session, no key and no network
     if args.set_level is not None:

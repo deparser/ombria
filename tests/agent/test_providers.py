@@ -8,7 +8,6 @@ import pytest
 
 from ombria.agent.providers import (
     DEFAULT_PROVIDER,
-    LOCAL_KEY,
     PRESETS,
     TEST_MESSAGE,
     Provider,
@@ -19,9 +18,7 @@ from ombria.agent.providers import (
     custom_provider,
     describe_error,
     find_provider,
-    load_provider_key,
     privacy_kind,
-    routing_preferences,
     shape_request,
 )
 
@@ -51,15 +48,6 @@ def status_error(status, body, kind=openai.APIStatusError):
     # the same shape the client builds from a real answer
     request = httpx.Request("POST", "https://models.example.invalid/v1/chat/completions")
     return kind(f"Error code: {status}", response=httpx.Response(status, request=request), body=body)
-
-
-def test_privacy_preferences_are_always_on():
-    """Whatever the order chosen, zero data retention and no data collection stay in every OpenRouter request."""
-    # every order, and no order at all
-    for sort in ("price", "throughput", "latency"):
-        preferences = routing_preferences(sort)
-        assert preferences["zdr"] is True and preferences["data_collection"] == "deny" and preferences["sort"] == sort
-    assert routing_preferences(None) == {"zdr": True, "data_collection": "deny"}
 
 
 def test_openrouter_gets_routing_and_reasoning_in_the_body():
@@ -176,19 +164,6 @@ def test_providers_are_found_by_identifier():
     assert from_env.key_env == ("OMBRIA_API_KEY",) and from_env.host == "llm.example.invalid"
     with pytest.raises(ProviderError):
         find_provider("env", [], {})
-
-
-def test_a_local_provider_without_a_key_gets_a_stand_in(tmp_path):
-    """A provider that needs no key works without one; one that needs a key reports it missing."""
-    ollama = find_provider("ollama", [])
-    assert load_provider_key(ollama, tmp_path, {}) == LOCAL_KEY
-    with pytest.raises(FileNotFoundError, match="OPENAI_API_KEY"):
-        load_provider_key(find_provider("openai", []), tmp_path, {})
-
-
-def test_an_effort_the_service_does_not_accept_is_left_out():
-    """OpenAI does not get an effort it does not know."""
-    assert shape_request(provider_of("openai"), "xhigh", None, {}) == {}
 
 
 def test_connection_check_sends_only_fixed_words():

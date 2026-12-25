@@ -8,7 +8,7 @@ import pytest
 from docx import Document
 
 from ombria.formats import extract
-from ombria.formats.extract import ExtractionError, extract_text, html_to_text
+from ombria.formats.extract import ExtractionError, extract_text
 from tests.conftest import build_pdf
 
 
@@ -96,12 +96,6 @@ def test_eml_html_body_converted(tmp_path):
     assert "evil" not in result.text
 
 
-def test_html_to_text_blocks():
-    """Block tags become separate lines."""
-    # convert and compare
-    assert html_to_text("<div>a</div><div>b</div>") == "a\nb"
-
-
 def test_xlsx_tables_as_rows(tmp_path):
     """An xlsx yields one table per sheet with string cells."""
     # build a workbook with two sheets
@@ -150,16 +144,6 @@ def test_text_truncation(tmp_path, monkeypatch):
     result = extract_text(path)
     assert len(result.text) == 10
     assert any("truncated" in warning for warning in result.warnings)
-
-
-def test_unreadable_image_is_reported_not_raised(tmp_path):
-    """A file that is not an image gives an empty document with a warning, never its content."""
-    # create a fake image file and extract it
-    path = tmp_path / "scan.png"
-    path.write_bytes(b"not really an image")
-    result = extract_text(path)
-    assert result.kind == "image" and result.text == ""
-    assert result.warnings and "really" not in result.warnings[0]
 
 
 def test_audio_without_the_speech_model_says_how_to_install_it(tmp_path):

@@ -1,19 +1,51 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-25)
 
 First public version.
 
 - Four levels per file or folder: hidden, structure only, masked, clear, kept in `.ombria.toml` in the project folder.
-- Masking of names, places, organizations, IBANs, emails, phones, addresses, codes and secrets, with rules and two
-  local detector models; placeholders are restored in the answers.
+- Masking of names, places, organizations, IBANs, emails, phones, addresses, license plates, codes (customer, case and
+  policy numbers too, after the words that announce them) and secrets, with rules and two local detector models;
+  placeholders are restored in the answers.
+- A benchmark of the masking that anyone can run, on invented texts and public datasets (`benchmark/`), with its figures
+  in the README.
 - Structure cards for tables, JSON, databases, documents and media, so the model can work on data it cannot read.
 - Scripts run in a macOS sandbox with no network; their output on structure-only data stays on the computer. A script
   cannot create a level 1 file (such as `.git`, `.ombria.toml` or `.env`), reach the settings of other apps, or leave
   a program running in its process group; the folders it may read never include the home folder, however the app was
   started. The home folder, `~/Library` and the folders that hold them cannot be opened as a project.
+- Charts from data the model cannot read: a script saves an SVG or PNG in the folder `OMBRIA_OUTPUT`, and the app
+  shows it to you only; the model learns only that there is a picture. You can open it or save it as a PNG; saved inside the
+  project it is hidden from the model.
 - Desktop app: file tree with levels, editor, "As the model sees it" view, chat with confirmations, local terminal,
   git panel, model settings with a key per provider, start screen with recent folders.
+- Tabs as in an editor: one click on a file shows it in a preview tab (italic name) that the next click reuses; a double
+  click or an edit keeps it open. Right-click a tab for Close and Close All.
+- Several files and folders can be selected in the tree (Cmd or Ctrl and click, Shift and click, Shift and the arrows) to
+  set their level together, and for scripts their
+  tool setting.
+- The model and its reasoning effort can be changed under the message box, between one message and the next; the menus
+  lead to the settings for everything else.
+- Every text file can be edited by hand in the app, whatever its level: a level limits the model, not you. Changes to
+  `.ombria.toml` are checked before they are saved, and used at once.
+- A level never limits the user in the app: the tree lists what is inside hidden folders, and the search and the git
+  diff cover every file. A file you hid is staged only after a confirmation, and a credentials file never is.
+- Preview of pictures and PDF files in the app, with zoom, drawn on this computer. Any file can be shown in the Finder
+  or opened with its default app; a script goes to the text editor and a program is only shown, so neither runs.
+- Saving a file that changed on disk after you opened it asks whether to overwrite it or to reload it.
+- Edit and Run menus: the usual editing commands; run a `.py`, `.sh` or `.js` file in your own terminal, with F5 or the
+  Run button of the editor; debug a Python file with `pdb` (⌃F5), with breakpoints in the editor, pause and restart. In the app's terminal `python` runs `python3` when the
+  computer has no `python`.
+- Your own tools: a script of the project becomes a tool of the model from the tree or with `ombria --add-tool`, in the
+  sandbox or, if you say so, with internet. The agenda of the demo is one. When a script needs the internet, the model
+  tells you how to allow it.
+- The Flow window is a map: your computer, the sandbox, your tools, the model and the internet, with each
+  move of the chat drawn between them and what protects you in it. It shows no text of the chat; the Detail tab does.
+- Table view for csv, tsv and xlsx files, with the real values, which only you see: write in the cells, insert, delete,
+  sort and rename as in a spreadsheet, copy and paste blocks, undo, and freeze the first rows and columns (on this
+  computer only, not in the file). A csv keeps the exact text of the rows you did not change. A workbook with formulas,
+  charts, pictures or comments is read-only, because saving it here would lose them; so is the old xls format.
 - What crosses the edge of the computer, in two lanes: this computer on the left, the model on the right, and in the
   middle what Ombria did to each message (masked values, values put back, nothing to mask). It is the Detail tab of
   each chat and the Flow window, which follows the live chat.
@@ -28,21 +60,19 @@ First public version.
   the day go to the model with every request, masked by the level of each file.
 - Tools to `move` and `copy` a file of any format, and a `git` tool (`status`, `log`, `diff`, `fetch`, and `pull` and
   `commit` after a confirmation) that shows only what the level of each file allows and never runs a hook.
-- MCP servers on this computer (stdio) as connectors, listed in `~/.ombria/mcp.json`: a level per server (hidden,
-  masked or clear), `read_only` and `blocked` tools, and `folders` to offer a server only in the projects it is made
-  for; `ombria --connectors` and the settings list what the servers offer.
-- Make and add connectors safely: `ombria --new-connector` writes a small MCP server from a safe skeleton and protects
-  it, `ombria --add-connector` tries a script and adds it for its project only, and the settings do the same, turn a
-  server off or remove it. The list of servers says what to check (no folders, an unprotected script, free-text
-  commands, paths or URLs, and what the code of a Python script does: a shell, `eval`, files written, a key in the
-  code, `print`). `ombria --try-connector` and the Test button run one action and show its answer to the user only.
-  The skeleton has two patterns (a program that exists, an API with a key in a hidden file) and uses `scripts/.venv`
-  when there is one, protecting it. The settings are in tabs (Model, Privacy, Connectors), with a guide, a brief to
-  copy for a model that writes a connector, and recipes for calendar, mail, files, devices and messages.
 - `[protected]` in `.ombria.toml` lists paths that the model reads but can never change, with or without code.
-- The demo has an invented agenda served by an MCP server, three captures to file with `move` and protected
-  scripts; `demo/run.sh` makes the copy a git repository and gives the app a
-  configuration of its own.
+- The demo has three scripts, one for each tool setting (a sandbox tool that draws a chart from a structure-only table,
+  an agenda with internet and an ordinary script to run and debug), an `AGENTS.md`, three captures to file with `move`
+  and protected scripts; `demo/run.sh` makes the copy a git repository and gives the app a list of tools of its own.
+- A script cannot rename the folders that hold hidden, structure-only or protected files. From a script that works on
+  structure-only data the model learns only whether it finished, the kind of error and the data files it wrote. The
+  output of a script that can read masked files is shown to you before it goes to the model.
+- Nothing is sent while a model that finds names is missing, unless you accept it for the chat
+  (`--allow-missing-models` on the command line).
+- A git repository whose settings or hooks name programs is not used until you trust it.
+- The size (⌘+, ⌘−, ⌘0) and the font of the files can be changed, and the choice is kept.
+- The chat is a column of readable width with a message box that grows with the text, and the terminal is closed until
+  you open it. The view of what was sent says when names were not checked, instead of "nothing to mask".
 - Command line (`ombria`) with the same engine.
 - macOS application with its icon, installed in `~/Applications` and kept in the Dock with
   `ombria-app --install-launcher`; it opens on the start screen.

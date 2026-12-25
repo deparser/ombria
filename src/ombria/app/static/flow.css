@@ -1,6 +1,97 @@
 /*
- * The flow window: a page with the two lanes of flowview.css, on the frame grey, scrolling as a whole.
+ * The flow window: one picture of the computer, what is inside it and what crosses its edge (flowmap.js draws it), with
+ * the words of the current move under it, and the conversation in a column beside it. Colors: blue for where the action is, the yellow of the Masked level for
+ * placeholders, the red of Hidden for what is refused or kept back.
  */
 
 body { min-height: 100vh; background: var(--bg-panel); }
-#flow { max-width: 1400px; margin: 0 auto; }
+#flow { max-width: 1640px; margin: 0 auto; padding: var(--space-lg); display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--space-lg); align-items: start; }
+.map-main { display: flex; flex-direction: column; gap: var(--space-md); min-width: 0; }
+
+/* the conversation stays in view and scrolls on its own; each message of yours starts a group */
+.map-chat { position: sticky; top: var(--space-lg); height: calc(100vh - 2 * var(--space-lg)); display: flex; flex-direction: column; border-left: var(--line); padding-left: var(--space-md); }
+.map-chat h2 { margin: 0 0 var(--space-xs); font-size: var(--fs-meta); font-weight: var(--fw-semibold); text-transform: uppercase; color: var(--text-dim); }
+.map-log { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.map-log:empty::after { content: 'What you and the model say appears here, move by move.'; color: var(--text-dim); }
+.map-log li.head:not(:first-child) { margin-top: var(--space-md); padding-top: var(--space-md); border-top: var(--line); }
+.map-entry {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: var(--space-xs); border: 0; border-left: 3px solid var(--border-strong);
+  background: none; color: var(--text); font: var(--fs-meta) / var(--lh-body) var(--sans); text-align: left; cursor: pointer;
+}
+.map-entry:hover, .map-log li.now .map-entry { background: var(--bg-hover); }
+.map-log li.now .map-entry { border-left-color: var(--accent); }
+.map-entry b { font-weight: var(--fw-semibold); color: var(--text-bright); }
+.map-entry span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.map-entry span:empty { display: none; }
+.map-entry.masked, .map-entry.structure { border-left-color: var(--lv3); }
+.map-entry.stop { border-left-color: var(--lv1); }
+.map-entry.unchecked { border-left-color: var(--lv2); }
+
+@media (max-width: 1240px) {
+  #flow { grid-template-columns: minmax(0, 1fr); }
+  .map-chat { position: static; height: 360px; border-left: 0; padding-left: 0; }
+}
+
+/* a narrow window scrolls the picture instead of making its words too small to read */
+.map-scroll { overflow-x: auto; }
+.map { display: block; width: 100%; min-width: 860px; font-family: var(--sans); }
+.map text { text-anchor: middle; fill: var(--text-soft); font-size: 12px; }
+.map .map-place { font-size: 12px; font-weight: var(--fw-semibold); fill: var(--text-bright); }
+.map .map-place:first-of-type { text-anchor: start; }
+
+/* the edge of the computer is the line everything is about */
+/* clicks go through it to nothing: only the blocks answer */
+.map-computer { pointer-events: none; fill: var(--bg); stroke: var(--text-dim); stroke-width: 1.5; }
+
+.map-block { cursor: pointer; outline: none; }
+.map-block rect { fill: var(--bg-control); stroke: var(--border-strong); stroke-width: 1; transition: stroke 0.2s; }
+.map-block.model rect { fill: var(--bg-model); }
+.map-block .map-title { font-size: 13px; font-weight: var(--fw-semibold); fill: var(--text-bright); }
+.map-block:hover rect, .map-block.picked rect { stroke: var(--text-soft); }
+.map-block:focus-visible rect { stroke: var(--accent); stroke-width: 2; }
+.map-block.on rect { stroke: var(--accent); stroke-width: 2; }
+.map-block.busy rect { animation: map-busy 1.4s ease-in-out infinite; }
+@keyframes map-busy { 50% { stroke: var(--border-strong); } }
+
+/* the sandbox is a closed box: its wall is dashed, and its way out ends in a cross */
+.map-block.sandbox rect { stroke-dasharray: 6 4; stroke: var(--text-dim); }
+.map-block.sandbox.on rect { stroke: var(--accent); }
+.map-wire { fill: none; stroke: var(--border-strong); stroke-width: 1.5; }
+.map-wire.on { stroke: var(--accent); }
+.map-wire.closed { stroke: var(--text-dim); stroke-dasharray: 3 5; }
+.map-cross { fill: none; stroke: var(--lv1); stroke-width: 2.5; stroke-linecap: round; }
+.map .map-line.closed { fill: var(--text-dim); }
+
+.map-level.lv1 { fill: var(--lv1); }
+.map-level.lv2 { fill: var(--lv2); }
+.map-level.lv3 { fill: var(--lv3); }
+.map-level.lv4 { fill: var(--lv4); }
+.map .map-level-number { font-size: 11px; font-weight: var(--fw-bold); fill: var(--bg); }
+
+/* what travels: real values are white, placeholders are yellow, what is held back is red */
+.map-parcel { pointer-events: none; }
+.map-parcel rect { fill: var(--text-bright); }
+.map .map-parcel-text { font-weight: var(--fw-semibold); fill: var(--bg); }
+.map-parcel.masked rect, .map-parcel.structure rect { fill: var(--lv3); }
+.map-parcel.clear rect { fill: var(--lv4); }
+.map-parcel.unchecked rect { fill: var(--lv2); }
+.map-parcel.stop rect { fill: var(--lv1); }
+
+/* the words of the move; the height is kept, so the page does not jump at each one */
+.map-panel { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-md) var(--space-xl); padding: var(--space-md) 0; border-top: var(--line); }
+.map-words { flex: 1 1 420px; min-height: 48px; }
+.map-what { font-size: var(--fs-lead); font-weight: var(--fw-semibold); color: var(--text-bright); }
+.map-guard { margin-top: var(--space-2xs); line-height: var(--lh-body); color: var(--text); }
+.map-guard.unchecked { color: var(--lv2); }
+.map-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
+.map-btn {
+  height: 28px; padding: 0 var(--space-md); border: var(--line-strong); border-radius: var(--radius-sm);
+  background: var(--bg-control); color: var(--text-bright); font: var(--fs-meta) var(--sans); cursor: pointer;
+}
+.map-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.map-btn:disabled { opacity: 0.4; cursor: default; }
+.map-count { min-width: 64px; text-align: center; font-size: var(--fs-meta); font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.map-about { display: flex; flex-direction: column; gap: var(--space-2xs); max-width: 90ch; min-height: 60px; line-height: var(--lh-body); color: var(--text); }
+.map-about b { color: var(--text-bright); }
+
+@media (prefers-reduced-motion: reduce) { .map-block.busy rect { animation: none; } }

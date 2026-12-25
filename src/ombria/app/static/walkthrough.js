@@ -152,7 +152,7 @@ export function createWalkthrough(host) {
       id: 'see',
       title: 'Check what the model sees',
       text: 'Open a file as it would leave this computer: masked values are shown as placeholders. The Flow window '
-        + 'shows the same live, while you chat.',
+        + 'draws where your data goes while you chat.',
       done: () => false,
       action: { label: 'Open a file as the model sees it', run: () => { openSample(); finish('see'); } },
       slide: seeSlide,
@@ -478,7 +478,7 @@ export function createWalkthrough(host) {
     // the head: the title and the two kinds of progress, files and steps
     const head = h('header', { class: 'wt-head' }, [
       h('h1', { text: 'Get started: classify your files' }),
-      h('p', { class: 'wt-lead', text: 'Choose what the model may see of each file before you ask anything. Nothing has been sent yet.' }),
+      h('p', { class: 'wt-lead', text: 'Choose what the model may see of each file before you ask anything.' }),
       h('div', { class: 'wt-progress' }, [
         h('div', { class: 'wt-track', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(share) }, [
           h('span', { style: `width:${share}%` }),

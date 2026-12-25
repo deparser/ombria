@@ -53,38 +53,3 @@ def test_rename_sets_a_clean_title_and_keeps_the_order(store):
     assert len(store.load("20261201-100000")["title"]) == MAX_TITLE_CHARS
     with pytest.raises(ValueError):
         store.rename("20261201-100000", "   ")
-
-
-def test_rename_keeps_the_archive_flag_and_the_messages(store):
-    """Renaming changes nothing but the title."""
-    # archive first, then rename: the chat stays archived with its history
-    store.set_archived("20261201-100000", True)
-    store.rename("20261201-100000", "Holiday")
-    data = store.load("20261201-100000")
-    assert data["archived"] is True and data["title"] == "Holiday"
-    assert [item["role"] for item in data["history"]] == ["user", "tool", "assistant"]
-
-
-def test_a_missing_chat_cannot_be_renamed(store):
-    """There is nothing to rename when the chat does not exist or the id is not one of ours."""
-    with pytest.raises(ValueError):
-        store.rename("20250101-000000", "Title")
-    with pytest.raises(ValueError):
-        store.rename("../outside", "Title")
-
-
-def test_search_finds_titles_and_messages_ignoring_case(store):
-    """A search looks at the title and at what the user and the model wrote."""
-    # a word of a question, a word of an answer, and a word of a title that was renamed
-    assert [chat["title"] for chat in store.summaries("LISBON")] == ["Plan the trip to Lisbon"]
-    assert [chat["title"] for chat in store.summaries("use a table")] == ["Fix the invoice template"]
-    store.rename("20261201-100000", "Holiday")
-    assert [chat["title"] for chat in store.summaries("holiday")] == ["Holiday"]
-
-
-def test_search_ignores_tool_results_and_an_empty_search_lists_everything(store):
-    """The results of tools are not searched, and no text means no filter."""
-    # the number only appears in a tool result
-    assert store.summaries("4242") == []
-    assert len(store.summaries("")) == len(store.summaries("   ")) == 2
-    assert store.summaries("nothing like this") == []

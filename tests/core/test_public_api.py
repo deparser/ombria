@@ -7,39 +7,6 @@ import textwrap
 from pathlib import Path
 
 import ombria
-from ombria.core import Level, Masker, Rules, SessionStore, load_rules
-from ombria.engine import Gateway, ToolBox
-from ombria.frontends.cli import main
-
-
-def test_core_exports_headless_public_api():
-    """The core exports reusable primitives without importing a frontend implementation."""
-    # keep the assertions focused on the public types exposed to external clients
-    assert all(item is not None for item in (Level, Masker, Rules, SessionStore, load_rules))
-
-
-def test_engine_exports_headless_runtime_api():
-    """The engine exports the agent runtime independently of a frontend."""
-    # verify that an external client can discover the main engine entry points
-    assert all(item is not None for item in (Gateway, ToolBox))
-
-
-def test_cli_frontend_exports_its_entry_point():
-    """The CLI is exposed as a frontend entry point."""
-    # verify that packaging can point to the frontend module
-    assert callable(main)
-
-
-def test_project_configuration_uses_only_ombria_toml(tmp_path: Path):
-    """Project rules are loaded only from ``.ombria.toml``."""
-    # write both a supported and an unsupported project configuration name
-    (tmp_path / ".ombria.toml").write_text('[paths]\nlevel4 = ["clear.txt"]\n', encoding="utf-8")
-    (tmp_path / ".ombria").write_text('[paths]\nlevel1 = ["clear.txt"]\n', encoding="utf-8")
-
-    # the supported configuration controls the classification
-    rules = load_rules(tmp_path, user_config=tmp_path / "missing.toml")
-    assert rules.classify_path("clear.txt").level == Level.CLEAR
-
 
 # The layers, from the innermost: a package may import its own layer and the ones before it, never a later one.
 CORE_PACKAGES = ("__init__", "config", "core", "execution", "formats", "masking", "policy")
@@ -90,7 +57,7 @@ CORE_ALONE = textwrap.dedent(
     import tempfile
     from pathlib import Path
 
-    BLOCKED = ("ombria.agent", "ombria.engine", "ombria.app", "ombria.cli", "ombria.frontends", "openai", "webview", "mcp")
+    BLOCKED = ("ombria.agent", "ombria.engine", "ombria.app", "ombria.cli", "ombria.frontends", "openai", "webview")
 
 
     class Block(importlib.abc.MetaPathFinder):

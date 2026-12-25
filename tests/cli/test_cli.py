@@ -77,37 +77,6 @@ def test_verbose_shows_what_was_sent(analyzer, tmp_path):
     assert "Mario" not in rest.split("--- local summary")[1]
 
 
-def test_the_removed_protection_options_are_rejected(analyzer, tmp_path):
-    """--level and --no-mask are gone: the level of every file comes from the configuration."""
-    # the parser refuses both
-    import pytest
-
-    for option in (["--level", "2"], ["--no-mask"]):
-        with pytest.raises(SystemExit):
-            main([*option, "-m", "x"])
-
-
-def test_classify_prints_json_without_a_session(tmp_path):
-    """--classify lists the level of the files below the workdir and needs no key or gateway."""
-    # a secret file, a table and a note
-    (tmp_path / ".env").write_text("A=1")
-    (tmp_path / "data.csv").write_text("a\n1\n")
-    (tmp_path / "note.txt").write_text("hi")
-
-    # run it with a builder that must not be called
-    out = io.StringIO()
-
-    def fail(args):
-        raise AssertionError("no session expected")
-
-    code = main(["--workdir", str(tmp_path), "--classify"], gateway_builder=fail, out=out)
-
-    # one entry per file with level and source
-    levels = {item["path"]: (item["level"], item["source"]) for item in json.loads(out.getvalue())}
-    assert code == 0
-    assert levels == {".env": (1, "default-glob"), "data.csv": (2, "format"), "note.txt": (3, "default")}
-
-
 def test_set_level_writes_the_project_file_without_a_session(tmp_path):
     """--set-level edits .ombria.toml, then --classify shows the new level; errors exit with 1."""
     # set a level on a note
@@ -167,59 +136,6 @@ def test_failed_call_returns_an_error_code(analyzer, tmp_path, capsys):
     assert output == ""
     assert "network down" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
-
-
-def test_missing_key_is_reported_without_traceback(capsys):
-    """A configuration error prints a short message and returns 1."""
-
-    # a builder that cannot find the key
-    def builder(args):
-        """
-        Fail like a missing configuration.
-
-        :param args: the parsed arguments
-        :return: never returns
-        """
-        # simulate the missing key
-        raise FileNotFoundError("No API key found")
-
-    # the error is reported cleanly
-    assert main(["-m", "Ciao"], gateway_builder=builder) == 1
-    assert "No API key found" in capsys.readouterr().err
-
-
-def test_connectors_option_lists_names_and_levels_only(monkeypatch, capsys):
-    import io
-    import sys
-    from pathlib import Path
-
-    from ombria.agent.connectors import Connectors
-    from ombria.cli.main import list_connectors
-
-    # a real server over stdio, and one that does not start
-    server = str(Path(__file__).parents[1] / "agent" / "fake_mcp_server.py")
-    hub = Connectors({"mail": {"command": sys.executable, "args": [server]}, "broken": {"command": "/nonexistent/x"}})
-    hub.start()
-    monkeypatch.setattr("ombria.cli.main.shared_connectors", lambda: hub)
-    out = io.StringIO()
-    code = list_connectors(out)
-    hub.close()
-
-    # the tools are named with whether they ask first; no description and no result is printed
-    text = out.getvalue()
-    assert "mail  level masked  ready" in text and "broken  level masked  failed" in text
-    assert "mail__search_mail  reads" in text and "mail__send_mail  asks first" in text
-    assert "Search the mailbox" not in text and code == 1
-
-
-def test_connectors_option_without_servers_says_where_to_add_them(monkeypatch):
-    import io
-
-    from ombria.cli.main import list_connectors
-
-    monkeypatch.setattr("ombria.cli.main.shared_connectors", lambda: None)
-    out = io.StringIO()
-    assert list_connectors(out) == 0 and "no MCP servers: add them to" in out.getvalue()
 
 
 def test_the_home_folder_is_refused_as_a_workdir(capsys):

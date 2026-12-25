@@ -7,16 +7,38 @@ by the level of every file before it goes to the provider. Only plain ``git`` is
 identity or credential becomes an error message instead of a hang.
 """
 
+import hashlib
+import json
 import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from ombria.config.files import without_key_variables
+from ombria.config.files import CONFIG_DIR, without_key_variables, write_private_file
 
 # Git can be told to look for its hooks in a folder that does not exist, so none runs.
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
+
+# Never needed here, and each would run a program or enter a submodule, whose own settings are not checked.
+SAFE_OPTIONS = ("-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false")
+
+# The settings of a repository that name no program. Any other one (a filter, a credential helper, an ssh command, an
+# included file) waits until the user trusts the repository: a folder received from someone brings its own settings.
+HARMLESS_SETTINGS = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol"
+    r"|safecrlf|quotepath|fsmonitor)|extensions\.objectformat|user\.(name|email|signingkey)|commit\.gpgsign"
+    r"|init\.defaultbranch|branch\..*\.(remote|merge|rebase|description)|branch\.autosetup\w+"
+    r"|remote\..*\.(url|pushurl|fetch|push|tagopt|prune)|pull\.(rebase|ff)|push\.(default|autosetupremote)"
+    r"|submodule\..*\.(url|active)|submodule\.active|color\..*",
+    re.IGNORECASE,
+)
+IGNORE_SUBMODULES = "--ignore-submodules=dirty"
+PLAIN_DIFF = ("--no-ext-diff", "--no-textconv", IGNORE_SUBMODULES)
+HOOKS_SETTING = "core.hookspath"
+
+# Which programs of which repository the user trusts: the folder of git -> name -> digest, never a value.
+TRUSTED_PATH = CONFIG_DIR / "trusted_repositories.json"
 
 # a command that takes longer than this is stopped; the ones that use the network get more time
 GIT_TIMEOUT_SECONDS = 20
@@ -59,6 +81,9 @@ class Git:
         self._env = {**without_key_variables(os.environ), "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
         self._env["GIT_OPTIONAL_LOCKS"] = "0"
 
+        # the last check of the programs of the repository: what was looked at, and what was found
+        self._checked: tuple[Any, list[str]] = (None, [])
+
     def run(
         self, *args: str, check: bool = True, timeout: int = GIT_TIMEOUT_SECONDS
     ) -> subprocess.CompletedProcess[str]:
@@ -69,12 +94,30 @@ class Git:
         :param check: whether a failure raises
         :param timeout: seconds before the command is stopped
         :return: the finished process
+        :raises ValueError: if git fails, with its first message line, is not installed, or the repository names
+            programs that the user did not trust
+        """
+        # a repository that brings its own programs is left alone until the user trusts it
+        if self.untrusted():
+            raise ValueError("this repository can run its own programs: trust it in Source control first")
+        return self._execute(*args, check=check, timeout=timeout)
+
+    def _execute(
+        self, *args: str, check: bool = True, timeout: int = GIT_TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess[str]:
+        """
+        Run one git command without looking at the programs of the repository; the arguments are those of ``run``.
+
+        :param args: the arguments after ``git``
+        :param check: whether a failure raises
+        :param timeout: seconds before the command is stopped
+        :return: the finished process
         :raises ValueError: if git fails, with its first message line, or is not installed
         """
         # git is called by name, never through a shell
         try:
             done = subprocess.run(
-                ["git", "-C", str(self.root), *(() if self.hooks else NO_HOOKS), *args],
+                ["git", "-C", str(self.root), *SAFE_OPTIONS, *(() if self.hooks else NO_HOOKS), *args],
                 capture_output=True,
                 text=True,
                 env=self._env,
@@ -90,11 +133,83 @@ class Git:
             raise ValueError(lines[0] if lines else "git failed")
         return done
 
+    def _programs(self) -> tuple[str, dict[str, str]]:
+        """
+        Find what in the repository can make git run a program: settings that are not harmless, and active hooks.
+
+        :return: the folder of git, empty without a repository, and name -> digest of each program
+        """
+        # these two commands only read: they run no hook, no filter and no helper
+        found = self._execute("rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        if found.returncode:
+            return "", {}
+        folder = found.stdout.rstrip("\n")
+        listing = self._execute("config", "--local", "--list", "-z").stdout
+
+        # the settings, then the hooks that git would start; none of the hooks counts when they are all turned off
+        programs: dict[str, str] = {}
+        for item in filter(None, listing.split("\0")):
+            name = item.split("\n")[0]
+            if not HARMLESS_SETTINGS.fullmatch(name) and (self.hooks or name != HOOKS_SETTING):
+                programs[name] = hashlib.sha256((programs.get(name, "") + item).encode("utf-8")).hexdigest()
+        hooks = Path(folder) / "hooks"
+        for hook in sorted(hooks.iterdir()) if self.hooks and hooks.is_dir() else []:
+            if hook.suffix != ".sample" and hook.is_file() and os.access(hook, os.X_OK):
+                programs[f"hook {hook.name}"] = hashlib.sha256(hook.read_bytes()).hexdigest()
+        return folder, programs
+
+    def untrusted(self) -> list[str]:
+        """
+        List the programs of the repository that the user did not trust yet, or that changed since.
+
+        :return: the names of the settings and hooks, never their values
+        """
+        # the window asks every few seconds and one status is many commands: look again only when a file changed
+        folder = self._checked[0][0] if self._checked[0] else ""
+        stamp = self._stamp(folder)
+        if folder and stamp == self._checked[0]:
+            return self._checked[1]
+
+        # compare what is there with what was trusted
+        folder, programs = self._programs()
+        trusted = _load_trusted().get(folder, {})
+        names = [name for name, digest in programs.items() if trusted.get(name) != digest]
+        self._checked = (self._stamp(folder), names)
+        return names
+
+    @staticmethod
+    def _stamp(folder: str) -> tuple[Any, ...]:
+        """
+        Describe the files that decide which programs git may run.
+
+        :param folder: the folder of git, or an empty text
+        :return: the folder, then the time and size of its settings, of its hooks and of the list of trusted ones
+        """
+        # a missing file has no time
+        if not folder:
+            return ()
+        hooks = Path(folder) / "hooks"
+        files = [Path(folder) / "config", TRUSTED_PATH, hooks, *(sorted(hooks.iterdir()) if hooks.is_dir() else [])]
+        found = [file.stat() if file.exists() else None for file in files]
+        return folder, *((item.st_mtime_ns, item.st_ctime_ns, item.st_size) if item else None for item in found)
+
+    def trust(self) -> None:
+        """
+        Remember that the user trusts the programs of this repository as they are now; a change asks again.
+
+        :return: nothing
+        """
+        # only digests are kept: a setting can hold a credential
+        folder, programs = self._programs()
+        if folder:
+            write_private_file(TRUSTED_PATH, json.dumps({**_load_trusted(), folder: programs}, indent=2) + "\n")
+        self._checked = (None, [])
+
     def is_repo(self) -> bool:
         """
-        Tell whether the folder is inside a work tree.
+        Tell whether the folder is inside a work tree that may be used.
 
-        :return: true when it is
+        :return: true when it is, and the user trusts the programs it names, if any
         """
         # git itself decides, so a parent folder with a repository counts too
         try:
@@ -106,19 +221,23 @@ class Git:
         """
         Describe the repository: branch, distance from the remote, and the changed files.
 
-        :return: ``available``, ``repo``, ``branch``, ``ahead``, ``behind``, ``staged`` and ``changes``
+        :return: ``available``, ``repo``, ``branch``, ``ahead``, ``behind``, ``staged`` and ``changes``; for a
+            repository that is not trusted only ``available``, ``repo`` false and ``untrusted``, the programs it names
         """
         # no git, or no repository: the panel offers to create one
         try:
             subprocess.run(["git", "--version"], capture_output=True, check=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             return {"available": False, "repo": False}
+        untrusted = self.untrusted()
+        if untrusted:
+            return {"available": True, "repo": False, "untrusted": untrusted}
         if not self.is_repo():
             return {"available": True, "repo": False}
 
         # the repository may be a parent of the folder: only paths below the folder are shown
         prefix = self.run("rev-parse", "--show-prefix").stdout.strip()
-        raw = self.run("status", "--porcelain=v1", "-z", "-b", "--untracked-files=all").stdout
+        raw = self.run("status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", IGNORE_SUBMODULES).stdout
         entries = raw.split("\0")
         branch, ahead, behind = self._branch_line(entries[0])
         staged: list[dict[str, str]] = []
@@ -272,9 +391,9 @@ class Git:
         """
         # a new file has nothing to compare with: it is compared with an empty file, where exit code 1 is normal
         if untracked:
-            done = self.run("diff", "--no-index", "--", "/dev/null", path, check=False)
+            done = self.run("diff", *PLAIN_DIFF, "--no-index", "--", "/dev/null", path, check=False)
         else:
-            done = self.run("diff", *(["--cached"] if staged else []), "--", path)
+            done = self.run("diff", *PLAIN_DIFF, *(["--cached"] if staged else []), "--", path)
         text = done.stdout
         if len(text.encode("utf-8")) > MAX_DIFF_BYTES:
             text = text.encode("utf-8")[:MAX_DIFF_BYTES].decode("utf-8", "ignore") + "\n… diff cut here"
@@ -393,3 +512,17 @@ class Git:
         # same check as for checkout
         if name.startswith("-") or self.run("check-ref-format", "--branch", name, check=False).returncode:
             raise ValueError(f"not a valid branch name: {name}")
+
+
+def _load_trusted() -> dict[str, dict[str, str]]:
+    """
+    Read which programs of which repositories the user trusts.
+
+    :return: the folder of git -> name -> digest; empty when the file is missing or damaged, so everything asks again
+    """
+    # a damaged file trusts nothing
+    try:
+        found = json.loads(TRUSTED_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {key: value for key, value in found.items() if isinstance(value, dict)} if isinstance(found, dict) else {}

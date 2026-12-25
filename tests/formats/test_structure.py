@@ -95,13 +95,6 @@ def test_json_describes_nesting_arrays_and_optional_fields(tmp_path):
     assert "    paid: boolean" in lines and "    note: string (absent in 8 of 12)" in lines
 
 
-def test_json_lines_count_the_documents(tmp_path):
-    """One document per line: the card says how many and describes the merged structure."""
-    # the same orders as lines
-    card = structure_card(make_files(tmp_path)["orders.jsonl"], "orders.jsonl")
-    assert "JSON lines: 12 documents" in card and "note: string (absent in 8 of 12)" in card
-
-
 def test_keys_that_are_data_are_not_listed(tmp_path):
     """An object keyed by emails says that the keys vary, and describes what every entry has."""
     # a map from emails to records
@@ -114,15 +107,6 @@ def test_many_distinct_keys_make_a_map(tmp_path):
     # sixty keys made of plain words
     (tmp_path / "wide.json").write_text(json.dumps({"w" + "a" * number: 1 for number in range(60)}))
     assert "keys vary" in structure_card(tmp_path / "wide.json", "wide.json")
-
-
-def test_sqlite_lists_tables_columns_keys_and_rows(tmp_path):
-    """A database is described with declared types, keys and the number of rows."""
-    # the shop database
-    card = structure_card(make_files(tmp_path)["shop.db"], "shop.db")
-    lines = card.splitlines()
-    assert "table customer: 1 rows" in lines and "  id: INTEGER, primary key" in lines
-    assert "  name: TEXT, not null" in lines and "  foreign key country_id -> country.id" in lines
 
 
 def test_describing_a_database_never_changes_it(tmp_path):

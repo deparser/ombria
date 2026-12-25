@@ -21,7 +21,7 @@ level4 = ["3_Projects/ideas.csv", "scripts/**"]
 
 level2 = ["5_Leisure/trips/lisbon_2027.md"]
 
-# The model reads the scripts but cannot change them, not even with the code it runs: the agenda server runs outside
-# the sandbox, so a script that the model could rewrite would run with the rights of the user.
+# The model reads the scripts but cannot change them, not even with the code it runs: the agenda is a tool that runs
+# outside the sandbox, so a script that the model could rewrite would run with the rights of the user.
 [protected]
 paths = ["scripts/**"]

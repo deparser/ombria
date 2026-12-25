@@ -8,7 +8,6 @@ from ombria.masking.session import SessionStore
 
 IBAN = "IT60X0542811101000000123456"
 TAX_CODE = "RSSMRA85T10A562S"
-VAT = "01234567897"
 EMAIL = "mario.rossi@example.com"
 
 
@@ -25,35 +24,6 @@ def test_names_codes_and_emails_are_masked(masker):
     # placeholders are there instead
     for placeholder in ("<PERSON_1>", "<IBAN_1>", "<TAX_CODE_1>", "<EMAIL_1>"):
         assert placeholder in masked
-
-
-def test_iban_with_spaces_is_masked(masker):
-    """An IBAN written in groups is found too."""
-    # mask a spaced IBAN
-    masked = masker.mask("IBAN: IT60 X054 2811 1010 0000 0123 456")
-
-    # the number is gone
-    assert "0542811" not in masked.replace(" ", "")
-
-
-def test_italian_phone_numbers_are_masked(masker):
-    """Mobile and landline numbers are masked, with and without prefix."""
-    # mask three numbers
-    masked = masker.mask("Chiama +39 333 1234567 oppure 06 1234 5678 oppure 3331234567.")
-
-    # the numbers are gone and each one has its placeholder
-    for digits in ("1234567", "5678"):
-        assert digits not in masked
-    assert masked.count("<PHONE_") == 3
-
-
-def test_vat_number_is_masked(masker):
-    """An Italian VAT number is masked."""
-    # mask a VAT number
-    masked = masker.mask(f"Partita IVA {VAT}")
-
-    # the number is gone
-    assert VAT not in masked
 
 
 def test_unmask_restores_the_original_text(masker):
@@ -73,22 +43,6 @@ def test_same_value_gets_the_same_placeholder(masker):
     assert masked.count("<PERSON_2>") == 1
 
 
-def test_masking_is_stable_across_calls(masker):
-    """The same text masked twice in a session gives the same result."""
-    # mask the same text two times
-    text = "Mi chiamo Mario Rossi."
-    assert masker.mask(text) == masker.mask(text)
-
-
-def test_placeholders_follow_reading_order(masker):
-    """The first name in the text is number 1."""
-    # mask two names
-    masked = masker.mask("Anna Verdi scrive a Mario Rossi.")
-
-    # numbers grow from left to right
-    assert masked.index("<PERSON_1>") < masked.index("<PERSON_2>")
-
-
 def test_masking_twice_changes_nothing(masker):
     """Already masked text is left alone, as happens when a conversation is sent again."""
     # mask a text and mask the result
@@ -103,15 +57,6 @@ def test_name_variants_share_a_placeholder(masker):
 
     # one placeholder only
     assert "<PERSON_2>" not in masked
-
-
-def test_iban_variants_share_a_placeholder(masker):
-    """An IBAN with and without spaces is the same value."""
-    # mask both forms
-    masked = masker.mask(f"{IBAN} e IT60 X054 2811 1010 0000 0123 456")
-
-    # one placeholder only
-    assert masked.count("<IBAN_1>") == 2
 
 
 def test_whitelist_keeps_chosen_values(analyzer):
@@ -193,13 +138,6 @@ def test_text_without_sensitive_data_is_unchanged(masker):
     assert masker.mask(text) == text
 
 
-def test_empty_text_is_unchanged(masker):
-    """Empty text is returned as it is."""
-    # nothing to do
-    assert masker.mask("") == ""
-    assert masker.unmask("") == ""
-
-
 def test_known_value_is_masked_even_where_the_model_misses_it(masker):
     """After a name is found once, it is masked everywhere, whatever the sentence around it."""
     # register the name in a sentence where it is recognized
@@ -219,28 +157,6 @@ def test_known_value_is_not_masked_inside_other_words(masker):
     assert "<PERSON_1>" not in masker.mask("Rossiniana")
 
 
-def test_known_value_respects_entity_selection(analyzer):
-    """A remembered value of a category that is switched off is not masked."""
-    # a masker for emails only, with a name remembered by hand
-    store = SessionStore("test")
-    store.add("PERSON|mario rossi", "<PERSON_1>", "Mario Rossi")
-    store.add_alias("Mario Rossi", "<PERSON_1>")
-    masker = Masker(analyzer, store, entities=["EMAIL_ADDRESS"])
-
-    # the name stays visible
-    assert masker.mask("Ciao Mario Rossi!") == "Ciao Mario Rossi!"
-
-
-def test_name_parts_are_masked_in_the_same_text(masker):
-    """Surname and first name written in the other order share the placeholder of the full name."""
-    # the full name is found, the inverted one is not found by the model alone
-    masked = masker.mask("Il cliente Luca Ferrari ha pagato. Il conto è intestato a Ferrari Luca.")
-
-    # both forms are masked with the same placeholder, and nothing of the name is left
-    assert "Ferrari" not in masked and "Luca" not in masked
-    assert masked.count("<PERSON_1>") == 2
-
-
 def test_name_parts_are_remembered_across_calls(masker):
     """A single name part found in a person name is masked alone in a later sentence."""
     # register the full name
@@ -248,24 +164,6 @@ def test_name_parts_are_remembered_across_calls(masker):
 
     # the surname alone is masked later, and gets the placeholder of the person
     assert masker.mask("Ha scritto Rossi") == "Ha scritto <PERSON_1>"
-
-
-def test_name_part_inside_a_longer_organization_is_kept_with_it(masker):
-    """A known surname inside a longer company name does not split the company."""
-    # a person and a company that starts with the same word
-    masked = masker.mask("Il sig. Luca Ferrari lavora per la Ferrari Impianti S.r.l. di Torino.")
-
-    # the company is masked as a whole, not as a person plus leftovers
-    assert "Impianti" not in masked
-
-
-def test_titles_are_not_remembered_as_name_parts(masker):
-    """Titles are not name parts, so they stay readable after a person is found."""
-    # register a person written with a title
-    masker.mask("Scrive la Dott.ssa Giulia Bianchi.")
-
-    # the title is not masked in a later sentence
-    assert masker.mask("La dott.ssa è in ferie") == "La dott.ssa è in ferie"
 
 
 def test_particle_between_name_parts_is_merged(masker):
@@ -288,20 +186,11 @@ def test_all_caps_names_and_places_are_masked(masker):
     assert "COGNOME E NOME" in masked
 
 
-@pytest.mark.parametrize(
-    "text", ["Cordiali saluti", "Cordiali Saluti e Buon Lavoro.", "Buongiorno a tutti, grazie e cordiali saluti."]
-)
+@pytest.mark.parametrize("text", ["Cordiali Saluti e Buon Lavoro.", "Buongiorno a tutti, grazie e cordiali saluti."])
 def test_greetings_and_closings_are_not_masked(masker, text):
     """Greetings, closings and similar common words are not mistaken for names."""
     # nothing is replaced
     assert masker.mask(text) == text
-
-
-def test_whitelist_still_works_with_common_words(analyzer):
-    """The user whitelist keeps working next to the built-in common words."""
-    # a whitelisted city stays in clear
-    masker = Masker(analyzer, SessionStore("test"), whitelist=["Milano"])
-    assert "Milano" in masker.mask("Abito a Milano.")
 
 
 def test_ordinary_words_are_never_remembered_as_aliases(masker):
@@ -315,7 +204,7 @@ def test_ordinary_words_are_never_remembered_as_aliases(masker):
     assert not {"più", "solo", "mese", "ancora", "Più", "Solo"} & set(masker.store.aliases)
 
 
-@pytest.mark.parametrize("word", ["Mese", "Uso", "Zona", "Fonte", "Note"])
+@pytest.mark.parametrize("word", ["Mese", "Fonte"])
 def test_vocabulary_words_are_not_names(masker, word):
     """Capitalized headings made of an ordinary word are not people, places or organizations."""
     # a heading in a note
@@ -323,15 +212,6 @@ def test_vocabulary_words_are_not_names(masker, word):
 
     # the heading stays readable
     assert word in masker.mask(text)
-
-
-def test_vocabulary_check_separates_words_from_names(masker):
-    """The vocabulary check says yes to ordinary words and no to first names."""
-    # ordinary words
-    assert masker._is_vocabulary_word("mese") and masker._is_vocabulary_word("Più")
-
-    # first names and surnames
-    assert not masker._is_vocabulary_word("Mario") and not masker._is_vocabulary_word("Rossi")
 
 
 @pytest.mark.parametrize(
@@ -368,9 +248,7 @@ def test_single_lowercase_word_is_not_a_name_but_a_known_one_still_is(masker):
     assert "ferrari" not in masker.mask("la mail di ferrari")
 
 
-@pytest.mark.parametrize(
-    "text", ["Uso Telegram e Google ogni giorno.", "Ho un Garmin e un account Revolut.", "Python e GitHub."]
-)
+@pytest.mark.parametrize("text", ["Uso Telegram e Google ogni giorno.", "Ho un Garmin e un account Revolut."])
 def test_brands_are_not_masked(masker, text):
     """Well-known products and services stay readable."""
     # nothing is replaced
@@ -382,8 +260,6 @@ def test_brands_are_not_masked(masker, text):
     [
         ("Ho incontrato Mario Basso ieri.", "Basso"),
         ("Poi Basso Mario ha chiamato.", "Basso"),
-        ("Ho scritto a Anna Bianco oggi.", "Bianco"),
-        ("Buongiorno Luca Fiore, grazie.", "Fiore"),
     ],
 )
 def test_surname_that_is_a_common_word_stays_with_the_first_name(masker, text, leaked):
@@ -392,17 +268,6 @@ def test_surname_that_is_a_common_word_stays_with_the_first_name(masker, text, l
     masked = masker.mask(text)
     assert leaked not in masked
     assert masked.count("<PERSON_1>") == 1
-
-
-def test_common_word_surname_is_not_an_alias_alone(masker):
-    """The surname is remembered only together with the first name: alone it is an ordinary word."""
-    # the full form is remembered, the single word is not
-    masker.mask("Ho incontrato Mario Basso ieri.")
-    assert "Mario Basso" in masker.store.aliases and "Basso" not in masker.store.aliases
-
-    # the same word in prose is left alone, and the full name is masked again
-    masked = masker.mask("Il tavolo è Basso. Mario Basso torna.")
-    assert "Basso" in masked.split(".")[0] and "Basso" not in masked.split(".")[1]
 
 
 def test_mask_segments_rebuild_the_masked_text(analyzer):

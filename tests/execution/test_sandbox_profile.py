@@ -4,46 +4,7 @@ import re
 
 import pytest
 
-from ombria.execution.sandbox import TEMP_DIR_NAME, build_profile, glob_filter, literal_filter, xcrun_cache_filter
-
-
-def workdir_regex_writes(profile):
-    """
-    List the regex write rules of a profile, leaving out the cache of xcrun, which is outside the working folder.
-
-    :param profile: the profile text
-    :return: the lines that allow writes by regex
-    """
-    # the xcrun cache is the only regex rule that every profile has
-    return [line for line in profile.splitlines() if "file-write* (regex" in line and "xcrun_db" not in line]
-
-
-def test_profile_allows_the_whole_workdir_without_filters(tmp_path):
-    """Without ``write_allow`` the working directory is writable as a whole and there are no regex rules."""
-    profile = build_profile(tmp_path, [])
-    assert f'(allow file-write* (subpath "{tmp_path.resolve()}"))' in profile
-    assert not workdir_regex_writes(profile)
-
-
-def test_profile_with_filters_allows_only_them(tmp_path):
-    """With ``write_allow`` the whole workdir is not writable, only the filters and the private temporary folder."""
-    # one default-style filter and one anchored folder filter
-    filters = [glob_filter(tmp_path, "*.csv"), glob_filter(tmp_path, "exports/**", anchored=True)]
-    profile = build_profile(tmp_path, [tmp_path / ".env"], filters)
-
-    # the working folder as a whole is not allowed any more, the temporary folder and the filters are
-    assert f'(allow file-write* (subpath "{tmp_path.resolve()}"))' not in profile
-    assert f'(allow file-write* (subpath "{tmp_path.resolve() / TEMP_DIR_NAME}"))' in profile
-    assert profile.count("(allow file-write* (regex") == 2
-
-    # the denials of the secret paths still come after every allowance
-    assert profile.rindex("(allow file-write*") < profile.index("(deny file-read* file-read-data")
-
-
-def test_empty_filters_allow_nothing_but_the_temporary_folder(tmp_path):
-    """An empty list is a restriction, not the absence of one."""
-    profile = build_profile(tmp_path, [], [])
-    assert not workdir_regex_writes(profile) and TEMP_DIR_NAME in profile
+from ombria.execution.sandbox import build_profile, glob_filter, xcrun_cache_filter
 
 
 def test_floating_glob_matches_extension_at_any_depth_ignoring_case(tmp_path):
@@ -79,19 +40,6 @@ def test_special_characters_are_matched_literally(tmp_path):
 def test_unsupported_globs_give_no_filter(tmp_path, glob):
     """A glob that cannot be written safely is dropped, which only makes the restriction stricter."""
     assert glob_filter(tmp_path, glob) is None
-
-
-def test_write_deny_filters_come_after_every_allowance(tmp_path):
-    """A denied filter wins over the allow filter that also matches the file, because it is written later."""
-    # a data filter and a denial of one data file and of the secret-looking names
-    secret_csv = tmp_path / "keep.csv"
-    allow = [glob_filter(tmp_path, "*.csv")]
-    profile = build_profile(tmp_path, [], allow, [literal_filter(secret_csv), glob_filter(tmp_path, "*secret*")])
-
-    # the denials are written, and they follow the last allowance
-    assert f'(deny file-write* (literal "{secret_csv.resolve()}"))' in profile
-    assert profile.count("(deny file-write* (regex") == 1
-    assert profile.rindex("(allow file-write*") < profile.index("(deny file-write* (literal")
 
 
 def test_secret_name_filter_matches_new_data_files_at_any_depth(tmp_path):

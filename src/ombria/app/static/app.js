@@ -7,11 +7,13 @@
  */
 import { renderMarkdown } from './markdown.js';
 import {
-  clear, closeFloatingMenu, createEditor, createModelView, createTerminal, drawIcons, h, icon, openSheet, pressable,
+  breakpoints, clear, closeFloatingMenu, createEditor, createModelView, createTerminal, drawIcons, h, icon, openSheet, pressable, remeasureEditors,
   showFloatingMenu, trapFocus,
 } from './widgets.js';
 import { createWalkthrough } from './walkthrough.js';
 import { createLanes } from './flowview.js';
+import { createTableView } from './tableview.js';
+import { createViewer } from './viewer.js';
 
 (function () {
   'use strict';
@@ -42,6 +44,7 @@ import { createLanes } from './flowview.js';
   const TERM_SETTLE_MILLISECONDS = 800;
   const STICK_PIXELS = 40;
   const LAYOUT_KEY = 'ombria.layout';
+  const LEVEL_FOLDED_KEY = 'ombria.levelFolded';
   // each splitter: the CSS variable it sets, its default, its bounds and which side grows when dragging
   const SASHES = {
     'sash-explorer': { variable: '--explorer-w', size: 250, min: 160, max: 600, axis: 'x', sign: 1 },
@@ -55,16 +58,22 @@ import { createLanes } from './flowview.js';
     gitNote: '',
     searchOptions: { case: false, regex: false },
     // the choices of the window that Python keeps between runs; the walkthrough opens at startup until turned off
-    preferences: { show_walkthrough: true },
+    preferences: { show_walkthrough: true, file_font: 'system', file_font_size: 13 },
     project: '',
     model: '',
+    // the reasoning effort in use, empty for the model default, and the efforts the active provider accepts
+    effort: '', efforts: [],
     tree: null,
     nodes: new Map(),
     expanded: new Map(),
     visible: [],
     selected: '',
+    // the other rows marked with the selected one, to set their level together
+    marked: new Set(),
     tabs: [],
     view: false,
+    // whether csv and tsv files are shown as a table instead of their text
+    table: false,
     viewTimer: 0,
     // the last message sent, for the button that tries a failed turn again
     lastMessage: '',
@@ -90,6 +99,10 @@ import { createLanes } from './flowview.js';
     terminalCount: 1,
     activeTerm: null,
     termTyped: false,
+    // the terminal of the Run menu, the file it last ran, and whether it last started the debugger
+    runTerm: null,
+    runPath: null,
+    runDebug: false,
     chatViews: new Map(),
     liveView: 'chat',
     chatCount: 1,
@@ -155,17 +168,26 @@ import { createLanes } from './flowview.js';
 
   // how long a notice stays, and the timer that hides it
   const NOTICE_MILLISECONDS = 8000;
+  // a message with something to do needs more time to be read and used
+  const ACTION_NOTICE_MILLISECONDS = 20000;
   let noticeTimer = 0;
 
   /**
-   * Show a message above the status bar for a few seconds. A new message replaces the one on screen.
+   * Show a message at the top right for a few seconds. A new message replaces the one on screen.
    * @param {string} text the message
+   * @param {Object} [action] something the user has to do, as `label` and `run`: the message is then calm, not an
+   *   error, and it stays longer
    */
-  function showNotice(text) {
+  function showNotice(text, action = null) {
     $('notice-text').textContent = text;
     $('notice').hidden = false;
+    $('notice').classList.toggle('info', Boolean(action));
+    const button = $('notice-action');
+    button.hidden = !action;
+    button.textContent = action ? action.label : '';
+    button.onclick = action ? () => { hideNotice(); action.run(); } : null;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(hideNotice, NOTICE_MILLISECONDS);
+    noticeTimer = setTimeout(hideNotice, action ? ACTION_NOTICE_MILLISECONDS : NOTICE_MILLISECONDS);
   }
 
   /**
@@ -272,19 +294,19 @@ import { createLanes } from './flowview.js';
     // folders open and close; secret files get a key; the others go by extension
     if (node.is_dir) return open ? 'folder-open' : 'folder';
     if (node.locked) return 'secret';
-    const extension = node.name.includes('.') ? node.name.split('.').pop().toLowerCase() : '';
+    const extension = extensionOf(node.name);
     const group = Object.keys(EXTENSION_ICONS).find((key) => EXTENSION_ICONS[key].split(' ').includes(extension));
     return group || 'file';
   }
 
   /**
-   * Whether a folder is expanded: the choice of the user, else only the top level folders are open.
+   * Whether a folder is expanded: the choice of the user, else only the top level folders are open, not those of secrets.
    * @param {Object} node the folder
    * @param {number} depth how deep it is, 0 for the top level
    * @returns {boolean} true when expanded
    */
   function isExpanded(node, depth) {
-    return state.expanded.has(node.path) ? state.expanded.get(node.path) : depth === 0;
+    return state.expanded.has(node.path) ? state.expanded.get(node.path) : depth === 0 && !node.locked;
   }
 
   /**
@@ -332,14 +354,27 @@ import { createLanes } from './flowview.js';
 
     // a file shows its level, a folder only the mark of its own rule or its lock
     const attrs = {
-      class: `row${node.path === state.selected ? ' selected' : ''}`, role: 'treeitem', 'aria-level': String(depth + 1),
-      style: `padding-left:${depth * INDENT}px`, on: { click: () => pickNode(node, depth), contextmenu: (event) => rowMenu(event, node, depth) },
+      class: `row${selection().includes(node) ? ' selected' : ''}`, role: 'treeitem', 'aria-level': String(depth + 1),
+      'aria-selected': String(selection().includes(node)),
+      style: `padding-left:${depth * INDENT}px`,
+      on: {
+        click: (event) => {
+          if (event.shiftKey) markRange(node);
+          else if (event.metaKey || event.ctrlKey) toggleMark(node);
+          // one click previews a file, a second one soon after keeps it open; a folder toggles at every click
+          else pickNode(node, depth, node.is_dir || !clickedTwice(`row:${node.path}`));
+        },
+        contextmenu: (event) => rowMenu(event, node, depth),
+      },
     };
     if (node.is_dir) attrs['aria-expanded'] = String(open);
     if (!node.is_dir) {
       const automatic = node.source === 'format' || node.source === 'default';
+      // a level 1 script is not given to the model, so it carries no mark
+      const isTool = node.tool && node.tool !== 'no' && node.level !== 1;
+      if (isTool) children.push(h('span', { class: `tool-mark ${node.tool}`, text: node.tool === 'internet' ? 'tool · web' : 'tool' }));
       children.push(h('span', { class: `badge lv${node.level}${automatic ? ' auto' : ''}`, text: String(node.level) }));
-      attrs.title = `${levelName(node.level)} · ${sourceText(node)}`;
+      attrs.title = `${levelName(node.level)} · ${sourceText(node)}${isTool ? `\n${TOOL_MODES[node.tool].label}. ${TOOL_MODES[node.tool].meaning}` : ''}`;
     } else {
       // a folder shows a level only when every file below it has that same level
       const shared = folderLevel(node);
@@ -353,12 +388,58 @@ import { createLanes } from './flowview.js';
 
 
   /**
+   * The entries the level applies to: the marked rows when the selected one is among them, else the selected one.
+   * @returns {Object[]} the nodes of the tree
+   */
+  function selection() {
+    const paths = state.marked.has(state.selected) ? [...state.marked] : [state.selected];
+    return paths.map((path) => state.nodes.get(path)).filter(Boolean);
+  }
+
+  /**
+   * Mark these rows, with one of them as the selected one, and draw them.
+   * @param {string[]} paths the marked rows
+   * @param {string} selected the one that has the keyboard
+   */
+  function mark(paths, selected) {
+    state.marked = new Set(paths);
+    state.selected = selected;
+    $('tree').focus();
+    renderTree();
+    renderLevelSetter();
+  }
+
+  /**
+   * Add a row to the marked ones, or take it out (Cmd or Ctrl and click).
+   * @param {Object} node the node of the row
+   */
+  function toggleMark(node) {
+    const paths = new Set(selection().map((item) => item.path));
+    if (!paths.delete(node.path)) paths.add(node.path);
+    mark([...paths], paths.has(node.path) ? node.path : [...paths].pop() || '');
+  }
+
+  /**
+   * Mark every visible row from the first of the range to this one (Shift and click, or Shift and the arrows).
+   * @param {Object} node the node that ends the range
+   */
+  function markRange(node) {
+    const paths = state.visible.map((item) => item.node.path);
+    // the range starts where it started before, or at the selected row
+    const anchor = state.marked.has(state.selected) && paths.includes(state.anchor) ? state.anchor : state.selected;
+    const from = Math.max(0, paths.indexOf(anchor));
+    const to = paths.indexOf(node.path);
+    state.anchor = paths[from];
+    mark(paths.slice(Math.min(from, to), Math.max(from, to) + 1), node.path);
+  }
+
+  /**
    * Find the level that every file below a folder shares, going down the whole tree.
    * @param {Object} node a folder of the tree
    * @returns {number|null} the shared level, or null when the files differ or there are none
    */
   function folderLevel(node) {
-    // a secrets folder is never entered, so it is hidden as a whole; the answer is kept on the node
+    // a secrets folder is hidden as a whole; the answer is kept on the node
     if (node.locked) return 1;
     if (node.sharedLevel !== undefined) return node.sharedLevel;
     let shared = null;
@@ -377,8 +458,9 @@ import { createLanes } from './flowview.js';
   /**
    * Ask the user for a name or a confirmation in a small dialog; `window.prompt` is not available in the window.
    * @param {string} title the question
-   * @param {Object} options `value` to ask for text, `ok` for the button, `danger` for a destructive action
-   * @returns {Promise<string|boolean|null>} the text, true for a confirmation, or null when cancelled
+   * @param {Object} options `value` to ask for text, `ok` for the button, `danger` for a destructive action,
+   *   `other` for the label of a second choice
+   * @returns {Promise<string|boolean|null>} the text, true for a confirmation, `other` for the second choice, or null when cancelled
    */
   function askDialog(title, options = {}) {
     return new Promise((resolve) => {
@@ -397,7 +479,7 @@ import { createLanes } from './flowview.js';
           options.text ? h('div', { class: 'hint', text: options.text }) : '',
           input || '',
         ])],
-        foot: [cancel, ok],
+        foot: [cancel, options.other ? h('button', { class: 'ghost-btn', type: 'button', text: options.other, on: { click: () => finish('other') } }) : '', ok].filter(Boolean),
         onClose: () => resolve(answer),
       });
       dialog.overlay.addEventListener('keydown', (event) => {
@@ -510,7 +592,7 @@ import { createLanes } from './flowview.js';
     if (result.error) { summary.textContent = result.error; return; }
     summary.textContent = result.files.length
       ? `${result.total} results in ${result.files.length} files${result.truncated ? ' (first results only)' : ''}`
-      : 'No results. Level 1 files are never searched.';
+      : 'No results.';
 
     // a file header, then its matching lines
     for (const file of result.files) {
@@ -640,16 +722,16 @@ import { createLanes } from './flowview.js';
     const slash = item.path.lastIndexOf('/');
     const name = item.path.slice(slash + 1);
     const folder = slash > 0 ? item.path.slice(0, slash) : '';
-    const locked = item.level === 1 && !staged;
+    const locked = item.locked && !staged;
     const button = (name, label, handler, disabled) => h('button', {
       class: 'git-act', type: 'button', disabled: disabled ? 'disabled' : undefined, 'aria-label': `${label} ${item.path}`, title: label,
       on: { click: (event) => { event.stopPropagation(); handler(); } },
     }, [icon(name, 14)]);
-    const action = button(staged ? 'minus' : 'plus', locked ? 'Level 1 files are never staged' : staged ? 'Unstage' : 'Stage',
-      () => gitCall(staged ? 'git_unstage' : 'git_stage', [item.path]), locked);
+    const action = button(staged ? 'minus' : 'plus', locked ? 'Credentials files are never staged' : staged ? 'Unstage' : 'Stage',
+      () => (staged ? gitCall('git_unstage', [item.path]) : stageFile(item)), locked);
     const buttons = [];
     if (item.state !== 'D') buttons.push(button('open', 'Open file', () => openTab(item.path), false));
-    if (!staged && item.level !== 1) buttons.push(button('undo', item.state === '?' ? 'Move to Trash' : 'Discard changes', () => discardChange(item), false));
+    if (!staged) buttons.push(button('undo', item.state === '?' ? 'Move to Trash' : 'Discard changes', () => discardChange(item), false));
     buttons.push(action);
     const row = h('div', { class: `git-row${item.state === 'D' ? ' deleted' : ''}`, role: 'listitem', title: `${item.path} · ${STATE_WORDS[item.state] || item.state}` }, [
       h('span', { class: 'git-name', text: name }),
@@ -658,11 +740,21 @@ import { createLanes } from './flowview.js';
       ...buttons,
       h('span', { class: `git-state s${item.state === '?' ? 'u' : item.state}`, text: item.state === '?' ? 'U' : item.state }),
     ].filter(Boolean));
-    if (!locked) {
-      row.addEventListener('click', () => showDiff(item, staged));
-      pressable(row);
-    }
+    row.addEventListener('click', () => showDiff(item, staged));
+    pressable(row);
     return row;
+  }
+
+  /**
+   * Stage a file, asking first when it is hidden from the model: a commit can leave this computer with a push.
+   * @param {Object} item the changed file
+   */
+  async function stageFile(item) {
+    const hidden = item.level === 1;
+    if (hidden && !await askDialog(`Stage ${item.path}?`, {
+      text: 'You hid this file from the model. Once committed, a push sends it to the remote repository.', ok: 'Stage',
+    })) return;
+    await gitCall('git_stage', [item.path], hidden);
   }
 
   /**
@@ -689,6 +781,15 @@ import { createLanes } from './flowview.js';
     // no git, or no repository yet
     if (!status.available) {
       panel.append(h('div', { class: 'empty-note' }, [h('p', { text: 'Git is not installed on this computer.' })]));
+      return;
+    }
+    // a repository that names its own programs is not touched until the user trusts it
+    if (status.untrusted) {
+      panel.append(h('div', { class: 'empty-note' }, [
+        h('p', { text: 'This repository can run its own programs on this computer, outside the sandbox. Git is off until you trust it.' }),
+        h('p', { text: `It sets: ${status.untrusted.join(', ')}.` }),
+        h('button', { class: 'primary-btn', type: 'button', text: 'Trust this repository', on: { click: () => gitCall('git_trust') } }),
+      ]));
       return;
     }
     if (!status.repo) {
@@ -793,7 +894,7 @@ import { createLanes } from './flowview.js';
    */
   function closeMenu() {
     closeFloatingMenu();
-    for (const button of document.querySelectorAll('.menu-btn')) button.setAttribute('aria-expanded', 'false');
+    for (const button of document.querySelectorAll('.menu-btn, .composer-btn')) button.setAttribute('aria-expanded', 'false');
   }
 
   /**
@@ -806,7 +907,9 @@ import { createLanes } from './flowview.js';
     event.preventDefault();
     closeMenu();
 
-    // select the row first, so the level setter follows the menu
+    // select the row first, so the level setter follows the menu; a row of the marked group keeps the group
+    if (!selection().includes(node)) state.marked.clear();
+    else state.marked = new Set(selection().map((item) => item.path));
     state.selected = node.path;
     renderTree();
     renderLevelSetter();
@@ -817,23 +920,44 @@ import { createLanes } from './flowview.js';
       class: `ctx-item${extra.class ? ` ${extra.class}` : ''}`, role: 'menuitem', ...(extra.disabled ? { disabled: 'disabled' } : {}),
       on: { click: () => { closeMenu(); action(); } },
     }, extra.children || [label]);
-    items.push(entry(node.is_dir ? 'Expand or collapse' : 'Open', () => pickNode(node, depth)));
-    items.push(entry('Copy path', () => navigator.clipboard && navigator.clipboard.writeText(node.path)));
-    items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
-    items.push(entry('New file…', () => createEntry(node, false)));
-    items.push(entry('New folder…', () => createEntry(node, true)));
-    items.push(entry('Rename…', () => renameEntry(node)));
-    items.push(entry('Move to Trash…', () => trashEntry(node)));
-    items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
-    items.push(h('div', { class: 'ctx-title', text: node.is_dir ? 'Level for files in this folder' : 'Level' }));
+    const nodes = selection();
+    if (nodes.length > 1) {
+      items.push(entry('Copy paths', () => navigator.clipboard && navigator.clipboard.writeText(nodes.map((item) => item.path).join('\n'))));
+      items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
+    } else {
+      items.push(entry(node.is_dir ? 'Expand or collapse' : 'Open', () => pickNode(node, depth)));
+      if (!node.is_dir) items.push(entry('Open with default app', () => openOutside(node.path, false)));
+      items.push(entry('Show in Finder', () => openOutside(node.path, true)));
+      items.push(entry('Copy path', () => navigator.clipboard && navigator.clipboard.writeText(node.path)));
+      items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
+      items.push(entry('New file…', () => createEntry(node, false)));
+      items.push(entry('New folder…', () => createEntry(node, true)));
+      items.push(entry('Rename…', () => renameEntry(node)));
+      items.push(entry('Move to Trash…', () => trashEntry(node)));
+      items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
+
+    }
+
+    // a script has a second setting: the level says what the model sees, this one whether it is a tool of the model
+    if (nodes.every((item) => item.tool)) {
+      items.push(h('div', { class: 'ctx-title', text: 'Tool of the model' }));
+      for (const [mode, { label }] of Object.entries(TOOL_MODES)) {
+        items.push(entry(label, () => chooseTool(nodes, mode), { class: sharedTool(nodes) === mode ? 'active' : '', disabled: nodes.every((item) => item.level === 1) && mode !== 'no' }));
+      }
+      items.push(entry('How tools work…', () => openSettings('tools')));
+      items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
+    }
+    let title = node.is_dir ? 'Level for files in this folder' : 'Level: what the model sees';
+    if (nodes.length > 1) title = `Level of the ${nodes.length} selected`;
+    items.push(h('div', { class: 'ctx-title', text: title }));
 
     // the same choices as the level setter, with the current one marked
-    const current = node.is_dir ? node.rule_level : node.source === 'manual' ? node.level : null;
+    const current = sharedRule(nodes);
     for (const value of [1, 2, 3, 4, 'auto']) {
       const active = value === 'auto' ? current === null : value === current;
-      items.push(entry('', () => chooseLevel(node, value), {
-        class: `${value === 'auto' ? '' : `lv${value}`}${active ? ' active' : ''}`, disabled: node.locked,
-        children: value === 'auto' ? [node.is_dir ? 'No rule' : 'Automatic'] : [
+      items.push(entry('', () => chooseLevel(nodes, value), {
+        class: `${value === 'auto' ? '' : `lv${value}`}${active ? ' active' : ''}`, disabled: nodes.every((item) => item.locked),
+        children: value === 'auto' ? [nodes.every((item) => item.is_dir) ? 'No rule' : 'Automatic'] : [
           h('span', { class: 'num', text: String(value) }), h('span', { text: levelName(value) }),
         ],
       }));
@@ -844,16 +968,28 @@ import { createLanes } from './flowview.js';
   }
 
   /**
+   * Open a file with its app, or show it in the Finder. A file that could run a program is only shown.
+   * @param {string} path the file or folder
+   * @param {boolean} reveal true for the Finder
+   */
+  async function openOutside(path, reveal) {
+    const result = await call('open_outside', path, reveal);
+    if (!failed(result) && result.revealed && !reveal) showNotice('This kind of file is only shown in the Finder: opening it could run a program.');
+  }
+
+  /**
    * Select a node: a folder is expanded or collapsed, a file is opened in a tab.
    * @param {Object} node the node of the tree
    * @param {number} depth how deep it is
+   * @param {boolean} [preview] true to show a file in the preview tab
    */
-  async function pickNode(node, depth) {
+  async function pickNode(node, depth, preview = false) {
     // select it first, so the level setter follows; the tree keeps the keyboard focus
+    state.marked.clear();
     state.selected = node.path;
     $('tree').focus();
     if (node.is_dir) state.expanded.set(node.path, !isExpanded(node, depth));
-    else await openTab(node.path);
+    else await openTab(node.path, preview);
     renderTree();
     renderLevelSetter();
   }
@@ -868,10 +1004,14 @@ import { createLanes } from './flowview.js';
     const index = rows.findIndex((item) => item.node.path === state.selected);
     const current = rows[index];
     const select = (item) => {
+      // Shift extends the marked rows, any other move drops them
+      if (event.shiftKey) { markRange(item.node); return; }
+      state.marked.clear();
       state.selected = item.node.path;
       renderTree();
       renderLevelSetter();
     };
+    if (event.key === 'Escape' && state.marked.size) { mark([], state.selected); return; }
     const keys = ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Enter'];
     if (!keys.includes(event.key) || !rows.length) return;
     event.preventDefault();
@@ -905,41 +1045,75 @@ import { createLanes } from './flowview.js';
     state.levelCounts = counts;
     for (const strip of document.querySelectorAll('.level-counts')) drawLevelCounts(strip);
 
-    // describe the selection
-    const node = state.nodes.get(state.selected);
-    const options = $('level-opts');
-    clear(options);
-    $('level-setter').classList.toggle('empty', !node);
-    if (!node) {
-      $('sel-name').textContent = 'Nothing selected';
-      $('sel-source').textContent = '';
-      $('sel-meaning').textContent = 'Select a file or folder to choose its level.';
-      return;
+    // describe the selection; with nothing selected the card keeps its shape, with every choice disabled
+    const nodes = selection();
+    const many = nodes.length > 1;
+    const node = nodes.length ? state.nodes.get(state.selected) || nodes[0] : undefined;
+    const isTool = !many && node?.tool && node.tool !== 'no' && node.level !== 1;
+    $('level-now').textContent = node && !many ? `${levelLabel(node.level)}${isTool ? (node.tool === 'internet' ? ' · tool · web' : ' · tool') : ''}` : '';
+    let name = 'Nothing selected';
+    let source = 'Select a file or folder';
+    if (many) [name, source] = [`${nodes.length} selected`, 'One choice applies to all'];
+    else if (node) [name, source] = [node.is_dir ? `${node.name}/` : node.name, selectionSource(node)];
+    for (const [id, text, tip] of [['sel-name', name, node && !many ? node.path : name], ['sel-source', source, source]]) {
+      $(id).textContent = text;
+      $(id).dataset.tip = tip;
     }
-    $('sel-name').textContent = node.is_dir ? `${node.path}/` : node.path;
-    $('sel-source').textContent = selectionSource(node);
-    $('sel-meaning').textContent = node.is_dir
-      ? 'Set level for files in this folder. A file with its own level keeps it.'
-      : (LEVELS[node.level] || {}).meaning || '';
 
-    // one row per level with its colored number and name, plus Auto, which removes the manual choice
-    const current = node.is_dir ? node.rule_level : node.source === 'manual' ? node.level : null;
-    for (const value of [1, 2, 3, 4, 'auto']) {
-      const active = value === 'auto' ? current === null : value === current;
-      options.append(h('button', {
-        class: `${value === 'auto' ? '' : `lv${value}`}${!node.is_dir && current === null && value === node.level ? ' now' : ''}`,
-        type: 'button', 'aria-pressed': String(active),
-        'aria-label': value === 'auto' ? (node.is_dir ? 'Remove the folder rule' : 'Automatic level') : `Level ${levelLabel(value)}`,
-        title: value === 'auto'
-          ? `${node.is_dir ? 'No rule' : 'Automatic'}\nRemoves the level you chose, so the app decides again from the file type and the project rules.`
-          : `Level ${value} · ${levelName(value)}\nThe model: ${LEVEL_TEXTS[value]}`,
-        on: { click: () => chooseLevel(node, value) },
-        ...(node.locked ? { disabled: 'disabled' } : {}),
-      }, value === 'auto' ? [node.is_dir ? 'No rule' : 'Auto'] : [
-        h('span', { class: 'num', text: String(value) }),
-        h('span', { text: levelName(value) }),
-      ]));
-    }
+    // one row per level; the one in force is pressed, and Reset removes the choice of the user
+    const rules = nodes.map((item) => (item.is_dir ? item.rule_level : item.level));
+    const current = rules.every((value) => value === rules[0]) ? rules[0] : null;
+    const locked = nodes.every((item) => item.locked);
+    $('level-reset').disabled = locked || sharedRule(nodes) === null;
+    $('level-reset').onclick = () => chooseLevel(nodes, 'auto');
+    $('level-opts').replaceChildren(...[1, 2, 3, 4].map((value) => h('button', {
+      class: `lv${value}`, type: 'button', 'aria-pressed': String(value === current), 'aria-label': `Level ${levelLabel(value)}`,
+      title: `Level ${value} · ${levelName(value)}\nThe model: ${LEVEL_TEXTS[value]}`,
+      on: { click: () => chooseLevel(nodes, value) }, ...(locked ? { disabled: 'disabled' } : {}),
+    }, [h('span', { class: 'num', text: String(value) }), h('span', { text: levelName(value) })])));
+    renderToolSetter(nodes);
+  }
+
+  /**
+   * The level chosen by the user that these entries share: a folder rule or a file set by hand.
+   * @param {Object[]} nodes the entries
+   * @returns {number|null|undefined} the level, null when none has a choice, undefined when they differ
+   */
+  function sharedRule(nodes) {
+    const rules = new Set(nodes.map((node) => (node.is_dir ? node.rule_level : node.source === 'manual' ? node.level : null) ?? null));
+    return rules.size === 1 ? [...rules][0] : undefined;
+  }
+
+  /**
+   * The tool mode these scripts share.
+   * @param {Object[]} nodes the scripts
+   * @returns {string|undefined} `no`, `sandbox` or `internet`; undefined when they differ
+   */
+  function sharedTool(nodes) {
+    return nodes.every((node) => node.tool === nodes[0].tool) ? nodes[0].tool : undefined;
+  }
+
+  /**
+   * Draw the second setting of the selection: whether it is a tool of the model. Only scripts can be one; for anything
+   * else the choices are disabled and the line below says why.
+   * @param {Object[]} nodes the selected entries
+   */
+  function renderToolSetter(nodes) {
+    // a level 1 script can only stop being a tool
+    const scripts = nodes.length > 0 && nodes.every((node) => node.tool);
+    const hidden = scripts && nodes.every((node) => node.level === 1);
+    const current = scripts ? sharedTool(nodes) : undefined;
+    $('tool-opts').replaceChildren(...Object.entries(TOOL_MODES).map(([mode, { short, label, meaning }]) => h('button', {
+      type: 'button', 'aria-pressed': String(current === mode), 'aria-label': label, title: `${label}\n${meaning}`, text: short,
+      on: { click: () => chooseTool(nodes, mode) }, ...(!scripts || (hidden && mode !== 'no') ? { disabled: 'disabled' } : {}),
+    })));
+
+    // one line about the choice in force
+    let note = current ? TOOL_MODES[current].note : 'Different settings';
+    if (!scripts) note = 'Only scripts can be tools';
+    else if (hidden) note = 'Not offered while hidden';
+    $('tool-note').textContent = note;
+    $('tool-note').dataset.tip = note;
   }
 
   /**
@@ -967,20 +1141,61 @@ import { createLanes } from './flowview.js';
     // folders have no level of their own, only an optional rule for their files
     if (node.locked) return node.is_dir ? 'Locked: secrets folder' : 'Locked: credentials file';
     if (node.is_dir) {
-      return node.has_rule ? `Rule on this folder: level ${levelLabel(node.rule_level)}` : 'No rule on this folder';
+      return node.has_rule ? 'Folder rule for its files' : 'Folder without a rule';
     }
     return node.source === 'manual' ? 'Set by you' : `Automatic · ${SOURCE_LABELS[node.source] || node.source}`;
   }
 
   /**
-   * Assign a level to the selected node.
-   * @param {Object} node the node of the tree
-   * @param {number|string} value 1 to 4, or `auto`
+   * Make a script a tool of the model, or an ordinary file again.
+   * @param {Object|Object[]} entries the script, or several
+   * @param {string} mode `no`, `sandbox` or `internet`
    */
-  async function chooseLevel(node, value) {
-    // Python writes the rule in the project file
-    if (failed(await call('set_level', node.path, value))) return;
+  async function chooseTool(entries, mode) {
+    // a hidden script cannot become a tool, and one already in this mode needs nothing
+    const nodes = [entries].flat().filter((node) => node.tool !== mode && (mode === 'no' || node.level !== 1));
+    if (!nodes.length) return;
+    const name = nodes.length === 1 ? nodes[0].name : `${nodes.length} scripts`;
+
+    // the internet is the one choice that takes a script out of the sandbox, so it is explained first
+    if (mode === 'internet' && !(await askDialog(`Give ${name} the internet?`, {
+      text: 'The model gets each one as a tool that runs outside the sandbox, with your rights and the real values, and chooses its arguments. '
+        + 'You are asked before each command. Its whole folder is protected: the model can read the scripts in it but not change them.'
+        + (nodes.length > 1 ? `\n${nodes.map((node) => node.path).join('\n')}` : ''),
+      ok: nodes.length === 1 ? 'Make it a tool' : 'Make them tools',
+    }))) return;
+
+    // one script at a time; what was already changed is shown also when a later one is refused
+    let added = 0;
+    for (const node of nodes) {
+      const result = await call('set_tool', node.path, mode);
+      if (failed(result)) break;
+      added += result.protected.length;
+    }
     await loadTree();
+    // the protection is written in the rules, which may be open in a tab
+    if (added && state.tabs.some((tab) => tab.path === '.ombria.toml')) await reloadCleanTabs();
+    // the protection stays when the internet is taken away, so it is said: otherwise the model just cannot edit
+    const lost = nodes.filter((node) => node.tool === 'internet');
+    if (lost.length) {
+      showNotice(`${lost.length === 1 ? `${lost[0].name} has` : `${lost.length} scripts have`} no internet any more. The folder is still protected: the model can read it but not change it.`, {
+        label: 'Open the rules', run: () => { closeSettings(); openTab('.ombria.toml'); },
+      });
+    }
+  }
+
+  /**
+   * Set the level of one or more files or folders.
+   * @param {Object|Object[]} entries the entry of the tree, or several
+   * @param {number|string} value the level, or `auto`
+   */
+  async function chooseLevel(entries, value) {
+    // Python writes the rules in the project file; a locked entry cannot change
+    const paths = [entries].flat().filter((node) => !node.locked).map((node) => node.path);
+    if (!paths.length || failed(await call('set_level', paths, value))) return;
+    await loadTree();
+    // the rules may be open in a tab: an old text saved later would undo this choice
+    if (state.tabs.some((tab) => tab.path === '.ombria.toml')) await reloadCleanTabs();
     await refreshAllViews();
     await refreshSent();
   }
@@ -1003,6 +1218,19 @@ import { createLanes } from './flowview.js';
     2: 'the model sees only fields, types and counts, never the values.',
     3: 'the names, IBANs and secrets found are masked before sending.',
     4: 'sent as is; the secrets found are still masked.',
+  };
+
+  // the second setting of a script, in the words used by the tree, the card under it, the menu and the settings
+  const TOOL_MODES = {
+    no: { short: 'Off', label: 'Not a tool', note: 'Cannot be called by name', meaning: 'The model cannot call it. It can only run it as code, in the sandbox, without internet.' },
+    sandbox: {
+      short: 'Sandbox', label: 'Tool, in the sandbox', note: 'Callable, without internet',
+      meaning: 'The model can call it by name. It runs in the sandbox, without internet.',
+    },
+    internet: {
+      short: 'Internet', label: 'Tool, with internet', note: 'Callable, asks you first',
+      meaning: 'The model can call it by name. It runs outside the sandbox, with internet and your rights: you are asked before each command.',
+    },
   };
 
   // the tab being dragged, a key of the tree, or null
@@ -1049,19 +1277,13 @@ import { createLanes } from './flowview.js';
   }
 
   /**
-   * The layout when nothing is saved: an editor above the terminal on the left, and the chat on the right.
+   * The layout when nothing is saved: one area for the files and the chat. The terminal opens below it when it is asked.
    * @param {Array<string>} files the files to put in the editor, so resetting the layout keeps them open
    * @returns {Object} the tree
    */
   function defaultWorkbench(files = []) {
-    // the classic layout: files and the chat are tabs of one area, and the terminal is a tab in a panel below it
-    const share = terminalShare();
-    return {
-      type: 'split',
-      axis: 'column',
-      sizes: [1 - share, share],
-      children: [newGroup([...files, 'chat']), newGroup(['terminal'])],
-    };
+    // files and the chat are tabs of one area, with the whole height for them
+    return newGroup([...files, 'chat']);
   }
 
   /**
@@ -1282,7 +1504,9 @@ import { createLanes } from './flowview.js';
       viewPart: el.querySelector('.view-part'),
       empty: el.querySelector('.group-empty'),
       crumbs: el.querySelector('.crumbs'),
-      btnView: el.querySelector('.btn-view'),
+      btnView: el.querySelector('.btn-model'),
+      btnTable: el.querySelector('.btn-table'),
+      btnRun: el.querySelector('.btn-run'),
       bannerEl: el.querySelector('.banner'),
       bannerChip: el.querySelector('.banner-chip'),
       bannerText: el.querySelector('.banner-text'),
@@ -1290,12 +1514,25 @@ import { createLanes } from './flowview.js';
       legend: el.querySelector('.view-legend'),
       editorEl: el.querySelector('.editor'),
       modelEl: el.querySelector('.model-view'),
+      tableEl: el.querySelector('.table-view'),
+      viewerEl: el.querySelector('.file-viewer'),
       token: 0,
     };
     frame.editor = createEditor(frame.editorEl, editorChanged);
     frame.modelView = createModelView(frame.modelEl);
+    frame.tableView = createTableView(frame.tableEl, {
+      edit: editTable, step: stepTable, canStep: canStepTable, refuse: (message) => failed({ error: message }),
+    });
+    frame.viewer = createViewer(frame.viewerEl, { load: (path, page) => call('preview', path, page), open: openOutside });
+    // the model's view and the table view exclude each other
     frame.btnView.addEventListener('click', () => {
       state.view = !state.view;
+      if (state.view) state.table = false;
+      renderEditor();
+    });
+    frame.btnTable.addEventListener('click', () => {
+      state.table = !state.table;
+      if (state.table) state.view = false;
       renderEditor();
     });
     el.addEventListener('mousedown', () => focusGroup(group.id));
@@ -1404,6 +1641,7 @@ import { createLanes } from './flowview.js';
     if (place.zone === 'strip' && same && (place.before === key || (!place.before && from.tabs[from.tabs.length - 1] === key))) return;
     if (place.zone !== 'strip' && place.zone !== 'center' && same && from.tabs.length === 1) return;
 
+    pinTab(key);
     takeTab(key);
     let owner = target;
     if (place.zone === 'strip') addTab(key, target, target.tabs.indexOf(place.before));
@@ -1418,22 +1656,52 @@ import { createLanes } from './flowview.js';
   }
 
   /**
-   * Open a file in the group with the keyboard, or show it where it is when it is open.
+   * Open a file in the group with the keyboard, or show it where it is when it is open. A preview takes the place of
+   * the preview that the group already has, so looking through files does not pile up tabs.
    * @param {string} path the file
+   * @param {boolean} [preview] true for a tab that the next preview replaces
    */
-  async function openTab(path) {
+  async function openTab(path, preview = false) {
     const key = fileKey(path);
-    if (hasKey(key)) {
-      switchTab(key);
-      return;
+    if (!hasKey(key)) {
+      const opened = await call('open_file', path);
+      if (failed(opened)) return;
+      // a second click may have opened the file while this one was reading it
+      if (!hasKey(key)) {
+        state.tabs.push({ ...opened, saved: opened.text, preview });
+        const target = editorGroup();
+        const old = preview ? target.tabs.find((item) => isPreview(item)) : undefined;
+        const index = old ? target.tabs.indexOf(old) : -1;
+        if (old) discardTab(pathOf(old));
+        addTab(key, target, index);
+        focusGroup(target.id);
+        renderWorkbench();
+      }
     }
-    const opened = await call('open_file', path);
-    if (failed(opened)) return;
-    state.tabs.push({ ...opened, saved: opened.text });
-    const target = editorGroup();
-    addTab(key, target);
-    focusGroup(target.id);
-    renderWorkbench();
+    // opening it for good keeps a tab that was a preview
+    if (!preview) pinTab(key);
+    switchTab(key);
+  }
+
+  /**
+   * Tell whether a tab is the preview of a file. A file with unsaved changes is never one.
+   * @param {string} key the tab
+   * @returns {boolean} true when the next preview may replace it
+   */
+  function isPreview(key) {
+    const tab = state.tabs.find((item) => item.path === pathOf(key));
+    return Boolean(tab && tab.preview && tab.text === tab.saved);
+  }
+
+  /**
+   * Keep a preview tab open. A view or a tab that is already kept is left as it is.
+   * @param {string} key the tab
+   */
+  function pinTab(key) {
+    const tab = state.tabs.find((item) => item.path === pathOf(key));
+    if (!tab || !tab.preview) return;
+    tab.preview = false;
+    renderTabs();
   }
 
   /**
@@ -1730,16 +1998,32 @@ import { createLanes } from './flowview.js';
         if (view.onShow) view.onShow();
       }
     } else moveViewsOut(frame);
+    if (!tab || !tab.viewer) frame.viewer.close();
     if (!tab) return;
 
     frame.crumbs.textContent = `${state.project} / ${tab.path}`;
     drawBanner(frame, tab);
 
-    // the real file is edited, the model's view is read-only
-    frame.editorEl.hidden = state.view;
+    // a script has its Run button, for keyboards where macOS keeps the function keys
+    frame.btnRun.hidden = !RUNNABLE.test(tab.path);
+    frame.btnRun.onclick = () => runActive(false, tab.path);
+
+    // a csv or tsv file can be shown as a table; a workbook has no text, so it is always shown as one
+    const asTable = showsTable(tab);
+    frame.btnTable.hidden = Boolean(tab.viewer) || !TEXT_TABLE_EXTENSIONS.includes(extensionOf(tab.path));
+    frame.btnTable.setAttribute('aria-pressed', String(asTable));
+
+    // the real file is edited, as text or as a table; the model's view is read-only
+    const inViewer = Boolean(tab.viewer) && !state.view;
+    frame.editorEl.hidden = state.view || asTable || inViewer;
+    frame.viewerEl.hidden = !inViewer;
     frame.modelEl.hidden = !state.view;
+    frame.tableEl.hidden = !asTable;
+    if (asTable || inViewer) frame.legend.hidden = true;
     frame.btnView.setAttribute('aria-pressed', String(state.view));
     if (state.view) await refreshView(group);
+    else if (inViewer) await frame.viewer.show(tab);
+    else if (asTable) await drawTable(frame, tab);
     else frame.editor.show(tab.path, tab.text, tab.read_only);
   }
 
@@ -1796,6 +2080,8 @@ import { createLanes } from './flowview.js';
     const tab = path ? state.tabs.find((item) => item.path === path) : null;
     const view = VIEWS[key];
     if (!tab && !view) return null;
+    // an edited preview is kept from then on, also after it is saved
+    if (tab && tab.text !== tab.saved) tab.preview = false;
     const active = group.active === key;
     const name = path ? path.split('/').pop() : view.title;
     const label = [h('span', { text: name })];
@@ -1804,10 +2090,11 @@ import { createLanes } from './flowview.js';
       label.push(h('span', { class: 'dirty' }, tab.text !== tab.saved ? [icon('dot', 10)] : []));
     }
     return h('div', {
-      class: `tab${tab ? ` lv${tab.level}` : ' view-tab-item'}${active ? ' active' : ''}`, 'data-key': key, role: 'presentation',
+      class: `tab${tab ? ` lv${tab.level}` : ' view-tab-item'}${active ? ' active' : ''}${tab?.preview ? ' preview' : ''}`,
+      'data-key': key, role: 'presentation', on: { contextmenu: (event) => tabMenu(event, key) },
     }, [
       h('button', {
-        class: 'tab-btn', title: tab ? `${path}\nLevel ${tab.level} · ${levelName(tab.level)}\nThe model: ${LEVEL_TEXTS[tab.level]}` : view.title, draggable: 'true', role: 'tab', 'aria-selected': String(active),
+        class: 'tab-btn', title: tab ? `${path}\nLevel ${tab.level} · ${levelName(tab.level)}\nThe model: ${LEVEL_TEXTS[tab.level]}${tab.preview ? '\nPreview: double click to keep it open' : ''}` : view.title, draggable: 'true', role: 'tab', 'aria-selected': String(active),
         on: {
           click: () => tabClicked(group, key),
           dragstart: (event) => startTabDrag(event, key),
@@ -1821,20 +2108,58 @@ import { createLanes } from './flowview.js';
     ]);
   }
 
-  // the last click on a tab, to see a double click even when the first one redraws the strip
-  let lastTabClick = { key: '', at: 0 };
+  // the last click on a tab or a file row, to see a double click even when the first one redraws it
+  let lastClick = { key: '', at: 0 };
 
   /**
-   * A click shows the tab; a second click on it soon after maximizes its group, or gives the places back.
+   * Note a click and tell whether it is the second one on the same thing soon after the first.
+   * @param {string} key what was clicked
+   * @returns {boolean} true for a double click
+   */
+  function clickedTwice(key) {
+    const now = Date.now();
+    const twice = lastClick.key === key && now - lastClick.at < 400;
+    lastClick = twice ? { key: '', at: 0 } : { key, at: now };
+    return twice;
+  }
+
+  /**
+   * A click shows the tab; a second click on it soon after keeps a preview open, or else maximizes its group and gives
+   * the places back.
    * @param {Object} group the group of the tab
    * @param {string} key the tab
    */
   function tabClicked(group, key) {
-    const now = Date.now();
-    const twice = lastTabClick.key === key && now - lastTabClick.at < 400;
-    lastTabClick = twice ? { key: '', at: 0 } : { key, at: now };
+    const twice = clickedTwice(key);
     switchTab(key);
-    if (twice) toggleMaximize(group.id);
+    if (!twice) return;
+    if (isPreview(key)) pinTab(key);
+    else toggleMaximize(group.id);
+  }
+
+  /**
+   * Open the right-click menu of a tab.
+   * @param {MouseEvent} event the right click
+   * @param {string} key the tab
+   */
+  function tabMenu(event, key) {
+    event.preventDefault();
+    closeMenu();
+    const entry = (label, action) => h('button', {
+      class: 'ctx-item', role: 'menuitem', on: { click: () => { closeMenu(); action(); } },
+    }, [label]);
+    const items = [entry('Close', () => closeKey(key))];
+    if (isPreview(key)) items.push(entry('Keep open', () => pinTab(key)));
+    items.push(entry('Close All', closeAll));
+    showFloatingMenu(items, { x: event.clientX, y: event.clientY }, { onEscape: () => focusTab(key) });
+  }
+
+  /**
+   * Close every tab of the window, each one as its own rules say: a file with unsaved changes asks first.
+   */
+  function closeAll() {
+    // the list is taken first, because closing changes the groups
+    for (const key of groups().flatMap((group) => group.tabs)) closeKey(key);
   }
 
   /**
@@ -1914,13 +2239,16 @@ import { createLanes } from './flowview.js';
    * @param {Object} tab the file it shows
    */
   function drawBanner(frame, tab) {
-    // a file that cannot be shown as text says why
+    // the level says what the model sees; the viewer itself says why a file cannot be edited here
     frame.bannerEl.className = `banner lv${tab.level}`;
     frame.bannerChip.textContent = String(tab.level);
-    frame.bannerText.textContent = tab.message || `${levelName(tab.level)}: ${LEVEL_TEXTS[tab.level]}`;
+    const asTable = showsTable(tab);
+    frame.bannerText.textContent = (!asTable && !tab.viewer && tab.message) || `${levelName(tab.level)}: ${LEVEL_TEXTS[tab.level]}`;
     frame.bannerMode.textContent = state.view && tab.level !== 1
-      ? 'Read-only · what leaves this computer (with your unsaved changes)'
-      : tab.level === 1 ? 'Read-only · never sent to the model' : tab.read_only ? 'Read-only' : 'Editing the real file';
+      ? `Read-only · what leaves this computer (${isWorkbook(tab.path) ? 'the saved file' : 'with your unsaved changes'})`
+      : asTable ? `${tableMode(tab)} · only you see these values`
+        : tab.viewer ? 'The real file · only you see this'
+        : `${tab.read_only ? 'Read-only' : 'Editing the real file'}${tab.level === 1 ? ' · never sent to the model' : ''}`;
   }
 
   /**
@@ -1931,6 +2259,167 @@ import { createLanes } from './flowview.js';
       const tab = state.tabs.find((item) => item.path === pathOf(group.active));
       if (tab) drawBanner(frameOf(group), tab);
     }
+  }
+
+  // the files the table view can show: text tables, which also have an editor, and workbooks, which have none
+  const TEXT_TABLE_EXTENSIONS = ['csv', 'tsv'];
+  const WORKBOOK_EXTENSIONS = ['xlsx', 'xls'];
+  // how many changes of a table can be undone
+  const MAX_TABLE_STEPS = 50;
+
+  /**
+   * The extension of a file, in lower case.
+   * @param {string} path the file
+   * @returns {string} the extension without the dot, or an empty string
+   */
+  function extensionOf(path) {
+    const name = path.split('/').pop();
+    return name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  }
+
+  /**
+   * Tell whether a file is shown as a table now: a workbook always, a text table when the table view is on, and
+   * neither while the model's view is on.
+   * @param {Object} tab the file
+   * @returns {boolean} true when the table view is shown
+   */
+  function showsTable(tab) {
+    if (state.view || tab.viewer) return false;
+    return isWorkbook(tab.path) || (state.table && TEXT_TABLE_EXTENSIONS.includes(extensionOf(tab.path)));
+  }
+
+  /**
+   * Tell whether a file is a workbook. It has no text, so the text of its tab holds its changes not saved yet: it is
+   * empty when there are none, and only Python reads it.
+   * @param {string} path the file
+   * @returns {boolean} true for a workbook
+   */
+  function isWorkbook(path) {
+    return WORKBOOK_EXTENSIONS.includes(extensionOf(path));
+  }
+
+  /**
+   * Say whether a table can be changed, once Python has read it.
+   * @param {Object} tab the file
+   * @returns {string} the words for its banner
+   */
+  function tableMode(tab) {
+    const reason = tab.table?.view.read_only;
+    return reason ? `Read-only: ${reason}` : reason === '' ? 'Editing the real file' : 'The real values';
+  }
+
+  /**
+   * Fill the table view of a group with its file, unsaved changes included. The values are the real ones and stay in
+   * the window: nothing of this is sent to the model.
+   * @param {Object} frame the frame of the group
+   * @param {Object} tab the file
+   */
+  async function drawTable(frame, tab) {
+    // read it only when the text changed since the last time; an answer that arrives too late is dropped
+    const token = ++frame.token;
+    if (!tab.table || tab.table.stale || tab.table.text !== tab.text) {
+      if (frame.tableView.shown() !== tab.path) frame.tableView.note('Reading the table…');
+      const text = tab.text;
+      const view = await call('table_view', tab.path, text !== tab.saved ? text : null);
+      if (token !== frame.token) return;
+
+      // the same content keeps the table that is on screen
+      const same = tab.table && JSON.stringify(tab.table.view) === JSON.stringify(view);
+      tab.table = { text, view: same ? tab.table.view : view };
+    }
+
+    // a file that cannot be read as a table says why; changes that do not apply any more can be dropped
+    const { view } = tab.table;
+    drawBanner(frame, tab);
+    if (view.error) {
+      frame.tableView.note(view.error, isWorkbook(tab.path) && tab.text !== tab.saved ? h('button', {
+        type: 'button', class: 'danger-btn', text: 'Discard my changes',
+        on: { click: () => { tab.text = tab.saved; tab.steps = null; renderTabs(); renderEditor(); } },
+      }) : undefined);
+    } else frame.tableView.show(tab.path, view);
+  }
+
+  /**
+   * Do something with a tab after what is already going on with its table, so that two quick changes never start
+   * from the same text and a save never misses the last one.
+   * @param {Object} tab the file
+   * @param {function(): Promise} work what to do
+   * @returns {Promise} the result of the work
+   */
+  function afterTableWork(tab, work) {
+    const result = (tab.work || Promise.resolve()).then(work);
+    tab.work = result.catch(() => {});
+    return result;
+  }
+
+  /**
+   * Make one change to a table, kept as unsaved text like a change in the editor.
+   * @param {string} path the file
+   * @param {Object} edit the change, for `edit_table`
+   * @returns {Promise<boolean>} whether the table changed
+   */
+  async function editTable(path, edit) {
+    const tab = state.tabs.find((item) => item.path === path);
+    if (!tab) return false;
+    return afterTableWork(tab, async () => {
+      // Python makes the change and gives back the new text with its table
+      const before = tab.text;
+      const result = await call('edit_table', path, before, edit);
+      if (failed(result) || tab.text !== before) return false;
+      if (result.state === before) return true;
+
+      // one more step to undo; what was undone before cannot be done again
+      const steps = tab.steps || { undo: [], redo: [] };
+      steps.undo = [...steps.undo, { from: before, to: result.state }].slice(-MAX_TABLE_STEPS);
+      steps.redo = [];
+      tab.steps = steps;
+      tab.text = result.state;
+      tab.table = { text: tab.text, view: result.view };
+      renderTabs();
+      await renderEditor();
+      return true;
+    });
+  }
+
+  /**
+   * Find the next change to undo or redo. A text changed elsewhere, in the editor or on disk, makes it void.
+   * @param {Object} tab the file
+   * @param {string} name `undo` or `redo`
+   * @returns {string|null} the text to go to, or null
+   */
+  function tableStep(tab, name) {
+    const step = tab?.steps?.[name].at(-1);
+    if (!step) return null;
+    const [here, there] = name === 'undo' ? [step.to, step.from] : [step.from, step.to];
+    return here === tab.text ? there : null;
+  }
+
+  /**
+   * Tell whether a change of a table can be undone or done again.
+   * @param {string} path the file
+   * @param {string} name `undo` or `redo`
+   * @returns {boolean} true when it can
+   */
+  function canStepTable(path, name) {
+    return tableStep(state.tabs.find((item) => item.path === path), name) !== null;
+  }
+
+  /**
+   * Undo the last change of a table, or do again the last one undone.
+   * @param {string} path the file
+   * @param {string} name `undo` or `redo`
+   */
+  async function stepTable(path, name) {
+    const tab = state.tabs.find((item) => item.path === path);
+    if (!tab) return;
+    await afterTableWork(tab, async () => {
+      const text = tableStep(tab, name);
+      if (text === null) return;
+      tab.steps[name === 'undo' ? 'redo' : 'undo'].push(tab.steps[name].pop());
+      tab.text = text;
+      renderTabs();
+      await renderEditor();
+    });
   }
 
   // what the legend of the model's view says when no value was replaced, by the level of the file: a Structure only file
@@ -2000,7 +2489,7 @@ import { createLanes } from './flowview.js';
     const token = ++frame.token;
     // a file seen for the first time says what is going on, instead of an empty pane
     if (frame.shownPath !== tab.path) frame.modelView.show('', 'Masking this file: finding names, IBANs and secrets…', []);
-    const result = await call('model_view', tab.path, tab.text !== tab.saved ? tab.text : null);
+    const result = await call('model_view', tab.path, tab.text !== tab.saved && !isWorkbook(tab.path) ? tab.text : null);
     if (token !== frame.token) return;
     frame.shownPath = tab.path;
     drawModelView(frame, tab.path, result);
@@ -2095,16 +2584,54 @@ import { createLanes } from './flowview.js';
   }
 
   /**
-   * Save the active file, with the real values.
+   * Save a file, with the real values.
+   * @param {Object} tab the file, the active one when it is not given
    */
-  async function saveActive() {
-    // read-only files are never written
-    const tab = activeTab();
-    if (!tab || tab.read_only) return;
-    if (failed(await call('save_file', tab.path, tab.text))) return;
-    tab.saved = tab.text;
-    renderTabs();
+  async function saveActive(tab = activeTab()) {
+    // a cell being written is part of the file
+    if (!tab) return;
+    for (const frame of frames.values()) if (frame.tableView.shown() === tab.path) frame.tableView.commit();
+    await afterTableWork(tab, async () => {
+      // read-only files are never written; a workbook has no text to edit, but its table may have changes
+      const text = tab.text;
+      if (tab.read_only && text === tab.saved) return;
+      let result = await call('save_file', tab.path, text, tab.version);
+
+      // someone else wrote the file since it was opened: the user chooses which text stays
+      if (result.conflict) {
+        const choice = await askDialog(`${tab.path} changed on disk`, {
+          text: 'The model or another program wrote this file after you opened it. Overwrite replaces that version with yours. Reload drops your unsaved changes.',
+          ok: 'Overwrite', other: 'Reload', danger: true,
+        });
+        if (choice === 'other') { await reloadTab(tab); tab.steps = null; renderTabs(); await renderEditor(); }
+        if (choice !== true) return;
+        result = await call('save_file', tab.path, text);
+      }
+      if (failed(result)) return;
+      tab.version = result.version;
+
+      // the changes of a workbook are in the file now, and start again from there
+      if (isWorkbook(tab.path)) Object.assign(tab, { text: '', steps: null, table: tab.table && { ...tab.table, text: '', stale: true } });
+      else tab.saved = text;
+      // the rules of the project decide the level of every file, so the tree and the open tabs take the new ones
+      if (tab.path === '.ombria.toml') await loadTree();
+      renderTabs();
+      await renderEditor();
+    });
     await refreshAllViews();
+  }
+
+  /**
+   * Read an open file again from the disk. Its unsaved changes are dropped.
+   * @param {Object} tab the file
+   * @param {boolean} onlyClean true to leave the file alone when the user began to edit it meanwhile
+   */
+  async function reloadTab(tab, onlyClean = false) {
+    const opened = await call('open_file', tab.path);
+    if (opened.error || (onlyClean && tab.text !== tab.saved)) return;
+    Object.assign(tab, opened, { saved: opened.text });
+    // a table is read again too: the text of a workbook says nothing about its content
+    if (tab.table) tab.table.stale = true;
   }
 
   /**
@@ -2113,9 +2640,7 @@ import { createLanes } from './flowview.js';
   async function reloadCleanTabs() {
     // a file the user is editing is never replaced
     for (const tab of state.tabs) {
-      if (tab.text !== tab.saved) continue;
-      const opened = await call('open_file', tab.path);
-      if (!opened.error) Object.assign(tab, opened, { saved: opened.text });
+      if (tab.text === tab.saved) await reloadTab(tab, true);
     }
     renderTabs();
     await renderEditor();
@@ -2228,11 +2753,21 @@ import { createLanes } from './flowview.js';
     // unsaved text is not lost silently
     const tab = state.tabs.find((item) => item.path === path);
     if (tab && tab.text !== tab.saved && !window.confirm(`Close ${tab.path} without saving?`)) return;
+    dropEmpty(discardTab(path));
+    renderWorkbench();
+  }
+
+  /**
+   * Forget an open file: its tab, its text and its editor state. The caller draws the workbench again.
+   * @param {string} path the file
+   * @returns {Object|null} the group it left
+   */
+  function discardTab(path) {
     const group = takeTab(fileKey(path));
     for (const frame of frames.values()) frame.editor.forget(path);
-    if (tab) state.tabs.splice(state.tabs.indexOf(tab), 1);
-    dropEmpty(group);
-    renderWorkbench();
+    const at = state.tabs.findIndex((item) => item.path === path);
+    if (at >= 0) state.tabs.splice(at, 1);
+    return group;
   }
 
   /**
@@ -2259,6 +2794,7 @@ import { createLanes } from './flowview.js';
     setLevel: (node, value) => chooseLevel(node, value),
     openAsModel: async (path) => {
       state.view = true;
+      state.table = false;
       await openTab(path);
       renderEditor();
     },
@@ -2285,10 +2821,9 @@ import { createLanes } from './flowview.js';
   };
 
   /**
-   * Go back to a new install's layout: the files stay open, and the terminal and the chat come back in their places.
+   * Go back to a new install's layout: the files stay open beside the chat, and the terminal is closed.
    */
   function resetViews() {
-    if (!state.terms.size) startTerminal();
     root = defaultWorkbench(state.tabs.map((tab) => fileKey(tab.path)));
     renderWorkbench();
   }
@@ -2296,13 +2831,102 @@ import { createLanes } from './flowview.js';
   // ---------------------------------------------------------------- menu bar
 
 
+  // ---------------------------------------------------------------- the text of the files
+
+  // The fonts a file can be shown with: all of them come with the computer. Python keeps the same ids and sizes in
+  // preferences.py.
+  const FILE_FONTS = {
+    system: ['System mono', 'var(--mono)'],
+    menlo: ['Menlo', 'Menlo, var(--mono)'],
+    monaco: ['Monaco', 'Monaco, var(--mono)'],
+    courier: ['Courier New', '"Courier New", var(--mono)'],
+    sans: ['System sans, not monospaced', 'var(--sans)'],
+    serif: ['Georgia, not monospaced', 'Georgia, serif'],
+  };
+  const FILE_SIZE = { min: 9, normal: 13, max: 32 };
+  // + is a shifted = on some keyboards, so both make the text larger
+  const FILE_SIZE_KEYS = { '+': 1, '=': 1, '-': -1, 0: 0 };
+  let fileTextTimer = 0;
+
+  /**
+   * Draw the files with the chosen font and size: the editor, the model's view and the tables.
+   */
+  function applyFileText() {
+    // the height of a line follows the size, in whole pixels so the lines stay sharp
+    const { file_font: font, file_font_size: size } = state.preferences;
+    const root = document.documentElement.style;
+    root.setProperty('--file-font', FILE_FONTS[font][1]);
+    root.setProperty('--file-size', `${size}px`);
+    root.setProperty('--file-line', `${Math.round(size * 1.54)}px`);
+    remeasureEditors();
+  }
+
+  /**
+   * Change the font or the size of the files, and keep the choice for the next time.
+   * @param {string} name `file_font` or `file_font_size`
+   * @param {string|number} value the new value
+   */
+  function setFileText(name, value) {
+    // the change is drawn at once; the file is written after the last of many quick presses
+    state.preferences[name] = value;
+    applyFileText();
+    clearTimeout(fileTextTimer);
+    fileTextTimer = setTimeout(async () => {
+      for (const key of ['file_font', 'file_font_size']) failed(await call('set_preference', key, state.preferences[key]));
+    }, 400);
+  }
+
+  /**
+   * Make the shown file larger or smaller: the text of the files, or the picture when the file is one.
+   * @param {number} change 1 for larger, -1 for smaller, 0 for the normal size
+   */
+  function resizeFile(change) {
+    const tab = activeTab();
+    if (tab && tab.viewer) { frames.get(focusedNode().id).viewer.zoomBy(change); return; }
+    const size = change ? state.preferences.file_font_size + change : FILE_SIZE.normal;
+    setFileText('file_font_size', Math.min(FILE_SIZE.max, Math.max(FILE_SIZE.min, size)));
+  }
+
+  /**
+   * The entries that choose the font of the files, the one in use marked.
+   * @returns {Array<Object>} the actions
+   */
+  function fontActions() {
+    return Object.entries(FILE_FONTS).map(([id, [title]]) => ({
+      id: `font.${id}`,
+      title: `${state.preferences.file_font === id ? '✓ ' : ''}File font: ${title}`,
+      run: () => setFileText('file_font', id),
+    }));
+  }
+
   // ---------------------------------------------------------------- actions and command palette
 
   // Every action of the window. The menu bar, the command palette and the slash commands run these same entries.
   // `menu` puts an entry in a menu of the top bar; `slash` makes it a command typed in the message box.
   const ACTIONS = [
+    { id: 'edit.save', title: 'Save (⌘S)', menu: 'edit', enabled: () => Boolean(activeTab()), run: () => saveActive() },
+    ...[
+      ['undo', 'Undo (⌘Z)', 'history'], ['redo', 'Redo (⇧⌘Z)', 'history'],
+      ['cut', 'Cut (⌘X)', 'clipboard'], ['copy', 'Copy (⌘C)', 'clipboard'], ['paste', 'Paste (⌘V)', 'clipboard'],
+      ['selectAll', 'Select all (⌘A)', 'clipboard'],
+      ['find', 'Find and replace (⌘F)', 'text'], ['comment', 'Toggle comment (⌘/)', 'text'],
+    ].map(([name, title, group]) => ({
+      id: `edit.${name}`, title, group, menu: 'edit', enabled: () => Boolean(activeEditor()), run: () => editCommand(name),
+    })),
+    { id: 'run.file', title: 'Run file (F5 or ⌃⌥N)', menu: 'run', enabled: () => Boolean(fileToRun()), run: () => runActive(false) },
+    { id: 'run.debug', title: 'Debug or continue (⌃F5)', menu: 'run', enabled: () => Boolean(fileToRun()) || state.runDebug, run: () => continueOrRun(true) },
+    { id: 'run.stop', title: 'Stop (⇧F5)', menu: 'run', enabled: () => Boolean(state.runTerm), run: () => stopRun() },
+    { id: 'run.restart', title: 'Restart (⇧⌘F5)', menu: 'run', enabled: () => Boolean(state.runPath), run: () => restartRun() },
+    ...[['pause', 'Pause (F6)'], ['over', 'Step over (F10)'], ['into', 'Step into (F11)'], ['out', 'Step out (⇧F11)']].map(([step, title]) => ({
+      id: `run.${step}`, title, group: 'step', menu: 'run', enabled: () => state.runDebug, run: () => debugStep(step),
+    })),
+    {
+      id: 'run.breakpoint', title: 'Toggle breakpoint (F9)', group: 'break', menu: 'run',
+      enabled: () => Boolean(activeEditor()) && /\.py$/i.test(activeTab().path), run: () => editCommand('breakpoint'),
+    },
     { id: 'chat.new', title: 'New chat', menu: 'file', slash: '/new', meaning: 'start a new chat', run: () => newChat() },
     { id: 'terminal.new', title: 'New terminal', menu: 'file', run: () => newTerminal() },
+    { id: 'tabs.closeAll', title: 'Close All Tabs', menu: 'file', enabled: () => groups().some((group) => group.tabs.length), run: () => closeAll() },
     { id: 'folder.open', title: 'Open folder in a new window…', menu: 'file', run: () => openFolder() },
     { id: 'folder.close', title: 'Close folder', menu: 'file', run: () => closeFolder() },
     {
@@ -2310,30 +2934,34 @@ import { createLanes } from './flowview.js';
       meaning: 'summarize the older messages, so requests are smaller and cheaper', run: () => compactChat(),
     },
     { id: 'settings.model', title: 'Model settings…', menu: 'settings', run: () => openSettings() },
-    { id: 'view.flow', title: 'Flow: what the model sees', menu: 'view', run: async () => failed(await call('open_flow')) },
+    { id: 'settings.tools', title: 'Tools of the model…', menu: 'settings', run: () => openSettings('tools') },
+    { id: 'file.larger', title: 'Larger file text (⌘+)', menu: 'settings', run: () => resizeFile(1) },
+    { id: 'file.smaller', title: 'Smaller file text (⌘−)', menu: 'settings', run: () => resizeFile(-1) },
+    { id: 'file.normal', title: 'Normal file text (⌘0)', menu: 'settings', run: () => resizeFile(0) },
     ...[1, 2, 3, 4].map((level) => ({
       id: `level.${level}`, title: `Level of the selected file or folder: ${level}`,
-      run: () => { const node = state.nodes.get(state.selected); if (node) chooseLevel(node, level); else noteInChat('Select a file or folder first.'); },
+      run: () => { const nodes = selection(); if (nodes.length) chooseLevel(nodes, level); else noteInChat('Select a file or folder first.'); },
     })),
+    { id: 'view.explorer', title: 'Explorer', group: 'panels', menu: 'view', run: () => setSidebar('files') },
+    { id: 'view.git', title: 'Source control', group: 'panels', menu: 'view', run: () => toggleSidebar('git') },
+    { id: 'view.search', title: 'Search', group: 'panels', menu: 'view', run: () => toggleSidebar('search') },
+    { id: 'chat.saved', title: 'Saved chats', group: 'panels', menu: 'view', run: () => setSidebar('chats') },
+    {
+      id: 'chat.sent', title: 'Detail: sent to the model', group: 'sent', menu: 'view',
+      run: () => { showView(state.liveView); setChatTab(state.liveView, 'detail'); },
+    },
+    { id: 'view.flow', title: 'Flow: what the model sees', group: 'sent', menu: 'view', run: async () => failed(await call('open_flow')) },
+    { id: 'layout.right', title: 'Split tab to the right', group: 'tab', menu: 'view', run: () => moveActive('right') },
+    { id: 'layout.down', title: 'Split tab down', group: 'tab', menu: 'view', run: () => moveActive('down') },
+    { id: 'layout.next', title: 'Move tab to the next group', group: 'tab', menu: 'view', run: () => moveActive('next') },
+    { id: 'layout.previous', title: 'Move tab to the previous group', group: 'tab', menu: 'view', run: () => moveActive('previous') },
+    { id: 'layout.maximize', title: 'Maximize or restore the group (⇧⌘M)', group: 'layout', menu: 'view', run: () => toggleMaximize() },
+    { id: 'view.reset', title: 'Reset layout', group: 'layout', menu: 'view', run: () => resetViews() },
     { id: 'help.start', title: 'Get started: classify your files', menu: 'help', run: () => showView('welcome') },
     {
       id: 'help.commands', title: 'Slash commands', menu: 'help', slash: '/help', meaning: 'list the commands',
       run: () => { showView(state.liveView); setChatTab(state.liveView, 'chat'); listCommands(); },
     },
-    { id: 'chat.saved', title: 'Saved chats', menu: 'view', run: () => setSidebar('chats') },
-    {
-      id: 'chat.sent', title: 'Detail: sent to the model', menu: 'view',
-      run: () => { showView(state.liveView); setChatTab(state.liveView, 'detail'); },
-    },
-    { id: 'view.explorer', title: 'Explorer', menu: 'view', run: () => setSidebar('files') },
-    { id: 'view.git', title: 'Source control', menu: 'view', run: () => toggleSidebar('git') },
-    { id: 'view.search', title: 'Search', menu: 'view', run: () => toggleSidebar('search') },
-    { id: 'layout.next', title: 'Move tab to the next group', menu: 'view', run: () => moveActive('next') },
-    { id: 'layout.previous', title: 'Move tab to the previous group', menu: 'view', run: () => moveActive('previous') },
-    { id: 'layout.right', title: 'Split tab to the right', menu: 'view', run: () => moveActive('right') },
-    { id: 'layout.down', title: 'Split tab down', menu: 'view', run: () => moveActive('down') },
-    { id: 'layout.maximize', title: 'Maximize or restore the group', menu: 'view', run: () => toggleMaximize() },
-    { id: 'view.reset', title: 'Reset layout', menu: 'view', run: () => resetViews() },
   ];
 
   /**
@@ -2353,7 +2981,7 @@ import { createLanes } from './flowview.js';
    * @returns {Array<Object>} the actions
    */
   function allActions() {
-    return [...ACTIONS, ...viewActions()];
+    return [...ACTIONS, ...fontActions(), ...viewActions()];
   }
 
   /**
@@ -2462,8 +3090,10 @@ import { createLanes } from './flowview.js';
   // the menus of the top bar: each one lists the actions of its group, and the views in the View menu
   const MENUS = {
     file: () => actionsIn('file'),
-    view: () => [...actionsIn('view'), { separator: true }, ...viewActions().map((action) => ({ label: action.title, run: action.run }))],
-    settings: () => actionsIn('settings'),
+    edit: () => actionsIn('edit'),
+    run: () => actionsIn('run'),
+    view: () => [...actionsIn('view'), { separator: true }, ...viewActions().map(asItem)],
+    settings: () => [...actionsIn('settings'), { separator: true }, ...fontActions().map(asItem)],
     help: () => actionsIn('help'),
   };
 
@@ -2473,8 +3103,20 @@ import { createLanes } from './flowview.js';
    * @returns {Array<Object>} the items, with a label and a run
    */
   function actionsIn(menu) {
-    return ACTIONS.filter((action) => action.menu === menu).map((action) => ({ label: action.title, run: action.run }));
+    const actions = ACTIONS.filter((action) => action.menu === menu);
+    return actions.flatMap((action, index) => (
+      index && action.group !== actions[index - 1].group ? [{ separator: true }, asItem(action)] : [asItem(action)]));
   }
+
+  /**
+   * An action as an entry of a menu.
+   * @param {Object} action the action
+   * @returns {Object} the item, with a label and a run
+   */
+  function asItem(action) {
+    return { label: action.title, run: action.run, disabled: Boolean(action.enabled) && !action.enabled() };
+  }
+
   /**
    * Open a menu of the top bar below its button; a second click on the same button closes it.
    * @param {HTMLElement} button the menu button
@@ -2499,6 +3141,135 @@ import { createLanes } from './flowview.js';
     });
   }
 
+  // ---------------------------------------------------------------- edit and run
+
+  // the files the Run menu can start
+  const RUNNABLE = /\.(py|sh|js|mjs)$/i;
+
+  /**
+   * The editor of the file with the keyboard, when its text is on screen.
+   * @returns {Object|null} the editor, or null in a view, a table, a preview or the model's view
+   */
+  function activeEditor() {
+    const tab = activeTab();
+    const frame = tab && frames.get(focusedNode().id);
+    return frame && frame.editorEl.offsetParent ? frame.editor : null;
+  }
+
+  /**
+   * Run an editing command on the file shown.
+   * @param {string} name the command
+   */
+  async function editCommand(name) {
+    const editor = activeEditor();
+    if (editor && !(await editor.command(name))) failed({ error: 'The menu cannot read the clipboard here. Press ⌘V.' });
+  }
+
+  /**
+   * The file the Run menu starts: the one with the keyboard or, from a terminal or the chat, the last one that ran.
+   * @returns {string|null} its path, or null when it is not a script of a known type
+   */
+  function fileToRun() {
+    const tab = activeTab();
+    const path = tab ? tab.path : state.runPath;
+    return path && RUNNABLE.test(path) ? path : null;
+  }
+
+  /**
+   * Save a file and run it in the terminal named Run, which is the user's own shell, outside the sandbox.
+   * @param {boolean} debug true to run it under the debugger
+   * @param {string|null} path the file
+   */
+  async function runActive(debug, path = fileToRun()) {
+    if (!path) { failed({ error: 'Open a .py, .sh or .js file first.' }); return; }
+
+    // what runs is what is on the disk
+    const tab = state.tabs.find((open) => open.path === path);
+    if (tab && tab.text !== tab.saved) await saveActive(tab);
+    if (tab && tab.text !== tab.saved) return;
+
+    // one terminal is kept for the runs, so a command never lands in a program of another terminal
+    if (!state.terms.has(state.runTerm)) {
+      state.runTerm = startTerminal();
+      state.terms.get(state.runTerm).name = 'Run';
+    }
+    const id = state.runTerm;
+    activateTerminal(id);
+    showView('terminal');
+    await openTerminal(id);
+    const result = await call('run_file', path, id, debug, debug ? breakpoints() : {});
+    if (failed(result)) return;
+    state.runDebug = debug;
+    state.runPath = path;
+    state.termTyped = true;
+    state.terms.get(id).term.focus();
+  }
+
+  /**
+   * Continue the debugger when it is running, else start the active file.
+   * @param {boolean} debug true to start it under the debugger
+   */
+  async function continueOrRun(debug) {
+    if (state.runDebug && !(await call('debug_step', 'continue', state.runTerm)).error) return;
+    state.runDebug = false;
+    await runActive(debug);
+  }
+
+  /**
+   * Advance the debugger by one step.
+   * @param {string} step `over`, `into`, `out` or `pause`
+   */
+  async function debugStep(step) {
+    if (state.runDebug) failed(await call('debug_step', step, state.runTerm));
+  }
+
+  /**
+   * Stop the program started from the Run menu, keeping its terminal.
+   */
+  async function stopRun() {
+    if (!state.terms.has(state.runTerm)) return;
+    failed(await call('stop_run', state.runTerm, state.runDebug));
+    state.runDebug = false;
+  }
+
+  /**
+   * Stop the file that last ran and start it again in the same way, with or without the debugger.
+   */
+  async function restartRun() {
+    const { runPath, runDebug } = state;
+    if (!runPath) return;
+    await stopRun();
+    await runActive(runDebug, runPath);
+  }
+
+  /**
+   * The keys of the Run menu, the same as in VSCode, but F5 alone runs and Ctrl+F5 debugs. Ctrl+Alt+N runs too: macOS
+   * may keep the function keys for itself.
+   * @param {KeyboardEvent} event the key
+   */
+  function runKey(event) {
+    const command = event.ctrlKey || event.metaKey;
+    const name = event.ctrlKey && event.altKey && event.code === 'KeyN' ? 'run' : event.key;
+    const action = {
+      run: () => runActive(false),
+      F5: () => {
+        if (event.shiftKey) return command ? restartRun() : stopRun();
+        return continueOrRun(command);
+      },
+      F6: () => debugStep('pause'),
+      F9: () => editCommand('breakpoint'),
+      F10: () => debugStep('over'),
+      F11: () => debugStep(event.shiftKey ? 'out' : 'into'),
+    }[name];
+    // a program in a terminal keeps its function keys, but in the Run terminal the debugger comes first, and F5
+    // and the Run key always belong to the menu: the keyboard is there after a run, and the next key may be Stop or Restart
+    const inRun = state.activeTerm === state.runTerm && (state.runDebug || ['F5', 'run'].includes(name));
+    if (!action || (event.target.closest?.('.xterm') && !inRun)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    action();
+  }
+
   // ---------------------------------------------------------------- terminals
 
   /**
@@ -2507,9 +3278,21 @@ import { createLanes } from './flowview.js';
    * @param {string} id the terminal view
    */
   async function openTerminal(id) {
-    // the shell gets the size of its panel
     const entry = state.terms.get(id);
     if (!entry) return;
+
+    // the panel and the Run menu may ask at the same moment: one call starts the shell
+    entry.opening = entry.opening || startShell(id, entry).finally(() => { entry.opening = null; });
+    await entry.opening;
+  }
+
+  /**
+   * Ask for the shell of a terminal.
+   * @param {string} id the terminal view
+   * @param {Object} entry its record
+   */
+  async function startShell(id, entry) {
+    // the shell gets the size of its panel
     entry.term.fit();
     const { cols, rows } = entry.term.size();
     const opened = await call('term_open', cols, rows, id);
@@ -3054,6 +3837,27 @@ import { createLanes } from './flowview.js';
   }
 
   /**
+   * Fold or unfold the data level panel, and remember the choice.
+   */
+  function wireLevelPanel() {
+    // the same chevron as the folders of the tree, then the choice of the last session, if any
+    const toggle = $('level-toggle');
+    toggle.querySelector('.chev').append(icon('chevron', 16));
+    const show = (open) => {
+      toggle.setAttribute('aria-expanded', String(open));
+      $('level-setter').classList.toggle('folded', !open);
+    };
+    let folded = false;
+    try { folded = localStorage.getItem(LEVEL_FOLDED_KEY) === '1'; } catch (error) { /* start unfolded */ }
+    show(!folded);
+    toggle.addEventListener('click', () => {
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      show(open);
+      try { localStorage.setItem(LEVEL_FOLDED_KEY, open ? '0' : '1'); } catch (error) { /* keep it in memory */ }
+    });
+  }
+
+  /**
    * Make the explorer's splitter draggable and restore its saved width. The splitters between the groups are made by
    * `splitter`.
    */
@@ -3174,10 +3978,12 @@ import { createLanes } from './flowview.js';
    * @returns {HTMLElement} the card
    */
   function toolCard(event) {
+    // a script is shown in full by its question, so here it is named, not quoted
+    const cmd = event.kind === 'python' ? 'script' : event.cmd;
     const note = h('div', { class: 'tool-note', text: event.note || '' });
     state.toolCards.set(event.id, note);
     return h('div', { class: 'tool-card' }, [
-      h('div', {}, [h('span', { class: `tool-name ${event.kind}`, text: event.kind }), ` ${event.cmd}`]),
+      h('div', {}, [h('span', { class: `tool-name ${event.kind}`, text: event.kind }), ` ${cmd}`]),
       note,
     ]);
   }
@@ -3211,7 +4017,36 @@ import { createLanes } from './flowview.js';
       const kind = line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : '';
       preview.append(h('div', { class: kind, text: line || ' ' }));
     }
-    const note = h('span', { class: 'note', text: event.action === 'connector' ? 'These values go to your server, not to the model.' : 'Real values go to disk, not to the model.' });
+    // the questions with words of their own; only the output of code can be allowed for the whole session
+    const isCode = ['bash', 'python'].includes(event.path);
+    // a tool with internet is never allowed as a group: only one command of it can be, by name
+    const isTool = event.action === 'tool';
+    const own = {
+      continue: {
+        title: 'Continue?', yes: 'Continue', no: 'Answer now', denied: 'The model will answer now.',
+        note: 'Stopping makes the model answer with what it has.',
+      },
+      unmasked: {
+        title: 'Send without finding names?', yes: 'Send anyway', no: 'Do not send', denied: 'Nothing was sent.',
+        note: 'Names, places and organizations would leave in clear, for this whole chat.',
+      },
+      output: {
+        title: isCode ? 'Send this output to the model?' : `Send ${event.path} to the model?`, yes: 'Send', no: 'Keep it here', group: 'code output',
+        denied: 'Kept on this computer. The model was told.',
+        note: 'The names and codes that Ombria finds are replaced. In encoded or altered text it finds none: do not send text you cannot read.',
+      },
+    }[event.action];
+    const notes = {
+      tool: 'Your tool runs outside the sandbox, with internet and the real values. What it prints is masked for the model.'
+        + (event.can_remember ? ' “Always allow” covers this command with any values, also in later chats. Undo it in Settings → Tools.' : ''),
+      run: 'Runs on this computer. You are asked before what it prints goes to the model, when it can read masked files.',
+    };
+    const titles = {
+      tool: 'Run your tool, with internet?',
+      run: event.path === 'python' ? 'Run this Python script?' : 'Run this command?',
+      git: event.path === 'pull' ? 'Pull from the remote?' : 'Commit these changes?',
+    };
+    const note = h('span', { class: 'note', text: own?.note || notes[event.action] || 'Real values go to disk, not to the model.' });
     const foot = h('div', { class: 'card-foot' });
 
     // answering locks the card; a question the window no longer waits for (timed out, or the turn was stopped)
@@ -3225,24 +4060,22 @@ import { createLanes } from './flowview.js';
     const answer = async (allow, remember = false) => {
       state.openQuestions.delete(expire);
       foot.replaceChildren(note);
-      note.textContent = allow ? (remember ? 'Allowed for this session.' : 'Allowed.') : (event.action === 'continue' ? 'The model will answer now.' : 'Denied. The model was told.');
+      note.textContent = allow ? (remember ? (isTool ? 'Allowed, and from now on without asking. Undo it in Settings → Tools.' : 'Allowed for this session.') : 'Allowed.') : (own?.denied || 'Denied. The model was told.');
       const result = await call('answer_confirm', event.id, allow, remember);
       if (result.error) expire();
       refreshAuto();
     };
-    // asking whether to go on has its own words and nothing to allow for the whole session
-    const more = event.action === 'continue';
-    const group = event.action === 'run' ? 'code' : event.action === 'connector' ? 'connector actions' : event.action === 'git' ? 'git actions' : 'file changes';
-    if (more) note.textContent = 'Stopping makes the model answer with what it has.';
+    const group = isTool ? null : own ? own.group : event.action === 'run' ? 'code' : event.action === 'git' ? 'git actions' : 'file changes';
     foot.append(
-      h('button', { class: 'primary-btn', type: 'button', text: more ? 'Continue' : 'Allow', on: { click: () => answer(true) } }),
-      ...(more ? [] : [h('button', { class: 'ghost-btn', type: 'button', text: `Allow all ${group} this session`, on: { click: () => answer(true, true) } })]),
-      h('button', { class: 'ghost-btn', type: 'button', text: more ? 'Answer now' : 'Deny', on: { click: () => answer(false) } }),
+      h('button', { class: 'primary-btn', type: 'button', text: own?.yes || 'Allow', on: { click: () => answer(true) } }),
+      ...(event.can_remember ? [h('button', { class: 'ghost-btn', type: 'button', text: `Always allow ${event.path}`, on: { click: () => answer(true, true) } })] : []),
+      ...(!group ? [] : [h('button', { class: 'ghost-btn', type: 'button', text: `Allow all ${group} this session`, on: { click: () => answer(true, true) } })]),
+      h('button', { class: 'ghost-btn', type: 'button', text: own?.no || 'Deny', on: { click: () => answer(false) } }),
       note,
     );
     return h('div', { class: 'card' }, [
       h('div', { class: 'card-head' }, [
-        h('span', { class: 'title', text: more ? 'Continue?' : event.action === 'connector' ? `Run ${event.path}?` : `${event.action} ${event.path}?` }),
+        h('span', { class: 'title', text: own?.title || titles[event.action] || `${event.action[0].toUpperCase()}${event.action.slice(1)} ${event.path}?` }),
         h('span', { class: 'tag', text: 'shown only to you' }),
       ]),
       preview,
@@ -3409,6 +4242,8 @@ import { createLanes } from './flowview.js';
     } else if (event.type === 'local') {
       // the real result belongs to the answer that follows: it is shown inside it, not as a second reply
       state.results.push(resultCard(event));
+    } else if (event.type === 'images') {
+      state.results.push(imagesCard(event));
     }
   }
 
@@ -3433,13 +4268,26 @@ import { createLanes } from './flowview.js';
     return parts;
   }
 
+  // a cell that holds a number, a date or an amount: some digits and no letters, but for the code of a currency
+  const NUMBER_CELL = /^[^\p{L}]*\d[^\p{L}]*([A-Z]{3})?$/u;
+
+  /**
+   * Tell whether the first row of a printed table holds the names of its columns.
+   * @param {Array<Array<string>>} table the rows
+   * @returns {boolean} true when no cell of the first row is a number and a column under it is made of numbers
+   */
+  function hasHeader([first, ...rest]) {
+    return rest.length > 0 && !first.some((cell) => NUMBER_CELL.test(cell))
+      && first.some((_, col) => rest.every((row) => NUMBER_CELL.test(row[col])));
+  }
+
   /**
    * Split the output of a script into tables and plain lines.
    *
    * A line with ` | ` is a table row, and consecutive rows form one table. A line without it, such as a heading
    * written as `== name ==`, stays outside the table, so each heading sits above its own rows.
    * @param {string} text the output
-   * @returns {Array<Object>|null} blocks `{table: rows}` or `{line, heading}`, or null when there is no table
+   * @returns {Array<Object>|null} blocks `{table: rows, header: names or null}` or `{line, heading}`, or null when there is no table
    */
   function asBlocks(text) {
     // a trailing separator, even a repeated one, is not an empty column
@@ -3465,6 +4313,7 @@ import { createLanes } from './flowview.js';
       const width = Math.max(...block.table.map((row) => row.length));
       for (const row of block.table) while (row.length < width) row.push('');
       while (width > 1 && block.table.every((row) => !row[block.table[0].length - 1])) for (const row of block.table) row.pop();
+      block.header = hasHeader(block.table) ? block.table.shift() : null;
     }
     return blocks;
   }
@@ -3508,7 +4357,7 @@ import { createLanes } from './flowview.js';
     const body = [];
     if (blocks) {
       body.push(h('div', { class: 'result-scroll' }, blocks.map((block) => block.table
-        ? h('table', { class: 'result-table' }, [h('tbody', {}, block.table.map((row) => h('tr', {}, row.map((cell) => h('td', { text: cell })))))])
+        ? h('table', { class: 'result-table' }, [block.header ? h('thead', {}, [h('tr', {}, block.header.map((cell) => h('th', { scope: 'col', text: cell })))]) : '', h('tbody', {}, block.table.map((row) => h('tr', {}, row.map((cell) => h('td', { text: cell })))))])
         : h('div', { class: block.heading ? 'result-section' : 'result-note', text: block.line }))));
     } else if (parts.stdout) {
       body.push(h('pre', { class: 'result-text', text: parts.stdout }));
@@ -3528,11 +4377,63 @@ import { createLanes } from './flowview.js';
         copy,
       ]),
       ...body,
-      h('div', { class: 'result-foot', text: 'Only you can see this: the model never gets it.' }),
+      h('div', { class: 'result-foot', text: 'The full output, shown only to you. The Detail tab shows what the model gets of it.' }),
     ]);
 
     // the answer that shows this card copies its output too, the error included when the script failed
     card.copyText = [parts.stdout, parts.stderr].filter(Boolean).join('\n');
+    return card;
+  }
+
+  /**
+   * Build a picture and its buttons.
+   * @param {{name: string, src: string}} image the picture, as a data URL
+   * @returns {HTMLElement[]} the picture, then the row of the buttons
+   */
+  function pictureRows(image) {
+    const picture = h('img', { class: 'result-image', src: image.src, alt: image.name });
+    const note = h('span', { class: 'result-meta' });
+    const send = async (openIt) => {
+      const result = await call('export_picture', image.name, asPng(picture), openIt);
+      if (result.error) note.textContent = result.error;
+      else if (result.path) note.textContent = result.hidden ? 'Saved, hidden from the model' : 'Saved';
+    };
+    const button = (label, openIt) => {
+      const node = h('button', { class: 'quiet-btn accent', type: 'button', text: label });
+      node.addEventListener('click', () => send(openIt));
+      return node;
+    };
+    return [picture, h('div', { class: 'result-actions' }, [note, button('Open', true), button('Save…', false)])];
+  }
+
+  /**
+   * Draw a picture into a PNG, at twice its size: an SVG loses whatever it could run when opened elsewhere.
+   * @param {HTMLImageElement} picture the loaded picture
+   * @returns {string} the PNG as a data URL
+   */
+  function asPng(picture) {
+    const canvas = document.createElement('canvas');
+    canvas.width = (picture.naturalWidth || 800) * 2;
+    canvas.height = (picture.naturalHeight || 500) * 2;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+  }
+
+  /**
+   * Build the box with the pictures a script made, which only the user sees.
+   * @param {Object} event the `images` event
+   * @returns {HTMLElement} the box
+   */
+  function imagesCard(event) {
+    const card = h('div', { class: 'card local' }, [
+      h('div', { class: 'card-head' }, [h('span', { class: 'title', text: event.images.length === 1 ? 'Chart' : 'Charts' })]),
+      ...event.images.flatMap(pictureRows),
+      h('div', { class: 'result-foot', text: 'Only you can see this: the model never gets it.' }),
+    ]);
+    card.copyText = '';
     return card;
   }
 
@@ -3824,6 +4725,8 @@ import { createLanes } from './flowview.js';
     if (!busy) flushResults();
     $('btn-send').hidden = busy;
     $('btn-stop').hidden = !busy;
+    // an answer ends with the model it started with
+    for (const button of document.querySelectorAll('.composer-btn')) button.disabled = busy;
     clearInterval(state.workingTimer);
     if (!busy) closeSteps();
     $('working').hidden = !busy;
@@ -3847,6 +4750,25 @@ import { createLanes } from './flowview.js';
   }
 
   /**
+   * Give the message box the height of its text; the style sheet says how far it can grow.
+   */
+  function fitPrompt() {
+    // a box off the page has no height to read, so it keeps the one of its single row
+    const box = $('prompt');
+    box.style.height = 'auto';
+    if (box.scrollHeight) box.style.height = `${box.scrollHeight}px`;
+  }
+
+  /**
+   * Put a text in the message box.
+   * @param {string} text the text, empty to clear it
+   */
+  function setPrompt(text) {
+    $('prompt').value = text;
+    fitPrompt();
+  }
+
+  /**
    * Send the message in the composer.
    */
   async function sendMessage() {
@@ -3857,13 +4779,13 @@ import { createLanes } from './flowview.js';
     // the box is cleared below without an input event, so the list is closed here
     $('cmd-suggest').hidden = true;
     if (message.startsWith('/')) {
-      box.value = '';
+      setPrompt('');
       await runCommand(message);
       return;
     }
     const started = await call('send', message);
     if (failed(started)) return;
-    box.value = '';
+    setPrompt('');
     state.lastMessage = message;
     addChat(userMessage(message), true);
     await rememberLiveChat();
@@ -3955,7 +4877,8 @@ import { createLanes } from './flowview.js';
     button.hidden = Boolean(result.error) || !result.groups.length;
     // its strip takes room above the chat, so it is only there while the pill is
     $('protection').hidden = button.hidden;
-    if (!button.hidden) button.textContent = `Auto-allow: ${result.groups.join(', ')} · turn off`;
+    const web = result.mode === 'auto' && [...state.nodes.values()].some((node) => node.tool === 'internet' && node.level !== 1);
+    if (!button.hidden) button.textContent = `Auto-allow: ${result.groups.join(', ')}${web ? ' (tools with internet still ask)' : ''} · turn off`;
   }
 
   // the lanes of the Detail tab: one set, which moves with the live chat like the composer
@@ -3984,12 +4907,13 @@ import { createLanes } from './flowview.js';
 
     // the counts are only shown once something has been sent: "4 Clear" next to "nothing sent" contradicts
     const rows = $('sent-counts');
-    rows.hidden = !(sent.messages || []).length;
+    const levels = sent.levels.filter((entry) => entry.parts.length);
+    rows.hidden = !(sent.messages || []).length || !levels.length;
     clear(rows);
-    for (const entry of sent.levels) {
-      const value = entry.level === 4 ? 'sent as is' : entry.parts.join(' · ') || 'nothing';
-      rows.append(h('span', { class: `lv${entry.level}`, title: `${entry.level} ${entry.label} in this session: ${value}` }, [
-        h('b', { text: String(entry.level) }), h('span', { text: value }),
+    for (const entry of levels) {
+      const value = entry.parts.map((part) => part.toLowerCase().replaceAll('_', ' ').replace(/ (\d+)$/, ' ×$1')).join(', ');
+      rows.append(h('span', { class: `lv${entry.level}`, title: `${levelLabel(entry.level)} in this session: ${value}` }, [
+        h('b', { text: `${entry.label}:` }), h('span', { text: value }),
       ]));
     }
   }
@@ -4041,8 +4965,9 @@ import { createLanes } from './flowview.js';
 
   /**
    * Open the settings sheet with the saved values, then show the selected provider and its models.
+   * @param {string|Event} [pane] the tab to show, `model` when a button passes its event
    */
-  async function openSettings() {
+  async function openSettings(pane) {
     // a notice that sends the user here would only cover the buttons of the sheet
     hideNotice();
     // the saved values, the providers and the choices come from Python
@@ -4055,6 +4980,7 @@ import { createLanes } from './flowview.js';
     });
     renderProviders();
     fillSettings(result.settings);
+    settingsState.dirty = false;
     $('privacy-lines').textContent = [
       result.privacy.zdr ? 'only endpoints on the zero data retention list of OpenRouter' : 'any endpoint',
       result.privacy.data_collection === 'deny' ? 'no provider that collects data' : 'providers that collect data too',
@@ -4063,34 +4989,15 @@ import { createLanes } from './flowview.js';
     $('provider-add').hidden = true;
     $('settings').hidden = false;
     $('set-key').value = '';
-    setSettingsTab('model');
-    $('set-provider').focus();
+    const tab = typeof pane === 'string' ? pane : 'model';
+    setSettingsTab(tab);
+    (tab === 'model' ? $('set-provider') : $(`settings-tab-${tab}`)).focus();
     await showProvider(false);
   }
 
-  // the brief for a model that writes a connector, read once from Python
-  let connectorBrief = '';
-
   /**
-   * List the MCP servers of the user with their level and what each offers: names only, never a result.
-   * Starting them can take a while, so the sheet opens first and the list fills in when it is ready.
-   */
-  async function showConnectors() {
-    const list = $('connectors-list');
-    clear(list);
-    $('connector-trial').hidden = true;
-    list.append(h('li', { class: 'hint', text: 'Starting the connectors…' }));
-    // the brief is read now, so the copy happens in the click itself, where the window allows it
-    if (!connectorBrief) connectorBrief = (await call('connector_document', 'brief')).text || '';
-    const result = await call('connectors');
-    renderConnectors(result);
-    // the guide is open until the user has a connector here, so the first look explains what they are
-    $('connector-guide').open = !result.error && !result.servers.some((server) => server.here);
-  }
-
-  /**
-   * Show one tab of the settings; the connectors are started only when their tab is opened, because it takes time.
-   * @param {string} pane model, privacy or connectors
+   * Show one tab of the settings; the tools are listed when their tab is opened.
+   * @param {string} pane model, privacy or tools
    */
   function setSettingsTab(pane) {
     for (const button of document.querySelectorAll('#settings-tabs .sub-tab')) {
@@ -4100,7 +5007,70 @@ import { createLanes } from './flowview.js';
       button.tabIndex = active ? 0 : -1;
       $(`settings-pane-${button.dataset.pane}`).hidden = !active;
     }
-    if (pane === 'connectors') showConnectors();
+    // the tools apply at once: without a change waiting in another tab, there is nothing to save or cancel
+    const applied = pane === 'tools' && !settingsState.dirty;
+    $('settings-save').hidden = applied;
+    $('settings-cancel').textContent = applied ? 'Close' : 'Cancel';
+    if (pane === 'tools') showUserTools();
+  }
+
+  /**
+   * List the tools of the user in the settings, and the scripts that could become one.
+   * @param {Object} [known] what Python returned, when it was just asked
+   */
+  async function showUserTools(known) {
+    const result = known || await call('user_tools');
+    if (failed(result)) return;
+
+    // one card per tool: its name, where it runs, what it says of itself, when it asks and what stops it
+    $('tools-list').replaceChildren(...result.tools.map((tool) => {
+      const node = state.nodes.get(tool.path) || { path: tool.path, name: tool.path.split('/').pop(), tool: tool.internet ? 'internet' : 'sandbox' };
+      const mode = h('select', { class: 'field-input', 'data-path': tool.path, 'aria-label': `Where ${tool.path} runs`, on: { change: () => changeTool(node, mode.value) } },
+        Object.entries(TOOL_MODES).map(([value, { label }]) => h('option', { value, text: label })));
+      mode.value = node.tool;
+      const quiet = tool.commands.map((name) => name.slice(tool.path.length).trim() || 'the script without arguments');
+      const again = h('button', { class: 'ghost-btn', type: 'button', text: 'Ask again',
+        on: { click: async () => { await showUserTools(await call('ask_tool_again', tool.path)); $('tool-script').focus(); } } });
+      return h('li', { class: 'mytool-item' }, [
+        h('div', { class: 'mytool-head' }, [h('strong', { text: tool.name || node.name }), mode]),
+        h('div', { class: 'hint mytool-path', text: tool.path }),
+        h('div', { class: 'hint', text: tool.about || 'It does not say what it does: write it in its first comment or docstring, so the model knows when to use it.' }),
+        ...(tool.internet ? [h('div', { class: 'mytool-head' }, [
+          h('span', { class: 'hint', text: quiet.length ? `Asks before each command, except: ${quiet.join(', ')}` : 'Asks before each command.' }),
+          ...(quiet.length ? [again] : []),
+        ])] : []),
+        ...(tool.problem ? [h('div', { class: 'hint mytool-warning', text: `It does not run now: ${tool.problem}.` })] : []),
+      ]);
+    }));
+    if (!result.tools.length) $('tools-list').append(h('li', { class: 'hint', text: 'None yet: the model has only the tools of Ombria. Choose a script below.' }));
+
+    // the scripts that are not tools; those at level 1 are only counted, because they cannot be one
+    const others = [...state.nodes.values()].filter((node) => node.tool === 'no');
+    const free = others.filter((node) => node.level !== 1).map((node) => node.path).sort();
+    const hidden = others.length - free.length;
+    $('tool-script').replaceChildren(
+      h('option', { value: '', text: free.length ? 'Choose a script…' : 'No other script in this project' }),
+      ...free.map((path) => h('option', { value: path, text: path })),
+    );
+    $('tool-mode').replaceChildren(...['sandbox', 'internet'].map((mode) => h('option', { value: mode, text: TOOL_MODES[mode].label })));
+    $('tool-add').disabled = true;
+    $('tools-others').textContent = `Scripts that are not tools: ${free.length}. `
+      + `${hidden ? `${hidden} more at level 1 cannot be tools: the model must not know they exist. ` : ''}`
+      + 'You can also select a script in the tree and choose next to its level.';
+    $('tools-note').textContent = `The list is saved in ${result.path}, outside every project: neither the model nor a folder you download can add a tool.`;
+  }
+
+  /**
+   * Change where a script runs from the settings, then list the tools again: also after a "no", to put the choice back.
+   * @param {Object} node the script
+   * @param {string} mode `no`, `sandbox` or `internet`
+   */
+  async function changeTool(node, mode) {
+    await chooseTool(node, mode);
+    await showUserTools();
+    // the list was drawn again: the keyboard goes back to the choice of the same script, or to the one that adds one
+    const same = [...document.querySelectorAll('#tools-list select')].find((item) => item.dataset.path === node.path);
+    (same || $('tool-script')).focus();
   }
 
   /**
@@ -4117,274 +5087,6 @@ import { createLanes } from './flowview.js';
     event.preventDefault();
     buttons[next].focus();
     setSettingsTab(buttons[next].dataset.pane);
-  }
-
-  /**
-   * Fill the list of servers from what Python returned, with what to check and the buttons to change each one.
-   * @param {Object} result `servers`, `path` and `scripts`, or `error`
-   */
-  function renderConnectors(result) {
-    const list = $('connectors-list');
-    const others = $('connectors-other');
-    clear(list);
-    clear(others);
-    if (result.error) {
-      list.append(h('li', { class: 'hint', text: `The servers could not be listed: ${result.error}` }));
-      return;
-    }
-
-    // one card per server: name, level and state, the command it runs, its tools, what to check, and the buttons
-    const levels = { 1: 'hidden', 3: 'masked', 4: 'clear' };
-    for (const server of result.servers) {
-      const asking = server.tools.filter((tool) => !tool.read_only).length;
-      const state = {
-        ready: `${server.tools.length} tools, ${asking} ask first`, hidden: 'not started',
-        off: 'turned off', failed: 'did not start',
-      }[server.status];
-      const scope = server.folders ? `only in ${server.folders} folder(s)` : 'every project';
-      const off = server.status === 'off';
-      const toggle = h('button', { class: 'ghost-btn', type: 'button', text: off ? 'Turn on' : 'Turn off',
-        on: { click: () => changeConnector(server.server, { enabled: off }) } });
-      const remove = h('button', { class: 'ghost-btn', type: 'button', text: 'Remove',
-        on: { click: () => removeConnector(server.server) } });
-      (server.here ? list : others).append(h('li', { class: 'connector-item' }, [
-        h('div', { class: 'connector-head' }, [
-          h('strong', { text: server.server }), toggle, remove,
-        ]),
-        h('div', { class: 'hint', text: `level ${levels[server.level] || 'not valid'} · ${state} · ${scope}` }),
-        h('div', { class: 'hint connector-command', text: `runs: ${server.command}` }),
-        ...server.tools.map((tool) => h('div', { class: 'hint',
-          text: `${tool.name} · ${tool.read_only ? 'reads' : 'asks you first'}` })),
-        ...server.warnings.map((warning) => h('div', { class: 'hint connector-warning', text: `Check: ${warning}` })),
-      ]));
-    }
-
-    // the connectors of other projects are listed apart, so it is clear they do nothing here
-    if (!list.children.length) list.append(h('li', { class: 'hint', text: 'No connector in this project yet.' }));
-    $('connectors-other').hidden = !others.children.length;
-    $('connectors-other-title').hidden = !others.children.length;
-
-    // the scripts of the project that could be added; hidden files are never listed
-    const select = $('connector-script');
-    clear(select);
-    select.append(h('option', { value: '', text: result.scripts.length ? 'A script of this project…' : 'No Python script in this project' }));
-    for (const path of result.scripts) select.append(h('option', { value: path, text: path }));
-    $('connectors-note').textContent = `Your connectors are saved in ${result.path}, outside every project: the model cannot change it. `
-      + 'One added here is offered only in this project, and its script is protected first.';
-  }
-
-  /**
-   * Start the chosen script once and show what it offers, with the command that will run, before adding it.
-   */
-  async function tryConnector() {
-    const path = $('connector-script').value;
-    const box = $('connector-trial');
-    if (!path) return;
-    clear(box);
-    box.hidden = false;
-    box.append(h('div', { class: 'hint', text: `Starting ${path}…` }));
-    const result = await call('probe_connector', path);
-    clear(box);
-    if (result.error || result.status !== 'ready') {
-      box.append(h('div', { class: 'hint connector-warning',
-        text: result.error || 'It did not start as an MCP server. Run it in the terminal to see why.' }));
-      return;
-    }
-
-    // what it offers, and the choices for adding it: a name and what the model sees of its results
-    const stem = path.split('/').pop().replace(/\.py$/, '').replace(/_mcp$/, '').replace(/[^A-Za-z0-9_-]/g, '-');
-    const name = h('input', { class: 'field-input', type: 'text', 'aria-label': 'Name of the connector', spellcheck: 'false' });
-    name.value = /^[A-Za-z]/.test(stem) ? stem.slice(0, 32) : `connector-${stem}`.slice(0, 32);
-    const level = h('select', { class: 'field-input', 'aria-label': 'What the model sees of its results' }, [
-      h('option', { value: 'masked', text: 'Results masked (safe default)' }),
-      h('option', { value: 'clear', text: 'Results in clear, secrets masked' }),
-    ]);
-    const add = h('button', { class: 'primary-btn', type: 'button', text: 'Add…',
-      on: { click: () => addConnector(path, name.value.trim(), level.value, result.command) } });
-    box.append(
-      h('div', { class: 'hint connector-command', text: `runs: ${result.command}` }),
-      ...result.tools.map((tool) => connectorToolRow(path, tool)),
-      ...(result.tools.length ? [] : [h('div', { class: 'hint', text: 'It offers no tools.' })]),
-      ...result.warnings.map((warning) => h('div', { class: 'hint connector-warning', text: `Check: ${warning}` })),
-      h('div', { class: 'key-row' }, [name, level, add]),
-    );
-  }
-
-  /**
-   * One action of a connector being tried: its name and description, and a Test button that opens a small form.
-   * @param {string} path the script, relative to the project
-   * @param {Object} tool `name`, `read_only`, `description` and `parameters`, the JSON schema of its arguments
-   * @returns {HTMLElement} the row
-   */
-  function connectorToolRow(path, tool) {
-    const form = h('div', { class: 'connector-test', hidden: true });
-    const test = h('button', { class: 'ghost-btn', type: 'button', text: 'Test',
-      on: { click: () => { form.hidden = !form.hidden; if (!form.children.length) buildActionForm(form, path, tool); } } });
-    return h('div', { class: 'connector-tool' }, [
-      h('div', { class: 'connector-head' }, [
-        h('span', { class: 'hint', text: `${tool.name} · ${tool.read_only ? 'reads' : 'asks you first'}${tool.description ? ` · ${tool.description}` : ''}` }),
-        test,
-      ]),
-      form,
-    ]);
-  }
-
-  /**
-   * Fill the form that runs one action: a field per argument, from its schema, then Run and the answer.
-   * @param {HTMLElement} form the empty form
-   * @param {string} path the script, relative to the project
-   * @param {Object} tool the action, as in `connectorToolRow`
-   */
-  function buildActionForm(form, path, tool) {
-    // one field per argument: a list for a fixed set of values, a number, a box, or text (JSON for lists and objects)
-    const schema = tool.parameters || {};
-    const required = new Set(schema.required || []);
-    const fields = [];
-    for (const [name, spec] of Object.entries(schema.properties || {})) {
-      const type = spec.type || 'string';
-      let input;
-      if (Array.isArray(spec.enum)) {
-        input = h('select', { class: 'field-input' }, [
-          ...(required.has(name) ? [] : [h('option', { value: '', text: '(not given)' })]),
-          ...spec.enum.map((value) => h('option', { value: JSON.stringify(value), text: String(value) })),
-        ]);
-      } else if (type === 'boolean') {
-        input = h('select', { class: 'field-input' }, [
-          ...(required.has(name) ? [] : [h('option', { value: '', text: '(not given)' })]),
-          h('option', { value: 'true', text: 'true' }), h('option', { value: 'false', text: 'false' }),
-        ]);
-      } else {
-        input = h('input', { class: 'field-input', type: type === 'integer' || type === 'number' ? 'number' : 'text',
-          spellcheck: 'false', autocomplete: 'off',
-          placeholder: type === 'array' || type === 'object' ? `JSON ${type}` : (spec.description || '') });
-      }
-      fields.push({ name, type, input, enumerated: Array.isArray(spec.enum) });
-      form.append(h('label', { class: 'field' }, [
-        h('span', { text: `${name}${required.has(name) ? ' *' : ''}${spec.description ? ` · ${spec.description}` : ''}` }), input,
-      ]));
-    }
-
-    // the answer appears here, for the user only
-    const output = h('pre', { class: 'connector-result', hidden: true });
-    const note = h('div', { class: 'hint', text: 'Only you see this answer. The model gets the same text, masked.' });
-    note.hidden = true;
-    const run = h('button', { class: tool.read_only ? 'primary-btn' : 'danger-btn', type: 'button',
-      text: tool.read_only ? 'Run' : 'Run for real…', on: { click: () => runAction(path, tool, fields, output, note) } });
-    if (!fields.length) form.append(h('div', { class: 'hint', text: 'This action takes no arguments.' }));
-    form.append(h('div', { class: 'key-row' }, [run]), output, note);
-  }
-
-  /**
-   * Read the form, ask first when the action may change something, run it and show the answer.
-   * @param {string} path the script, relative to the project
-   * @param {Object} tool the action
-   * @param {Array<Object>} fields the fields of the form
-   * @param {HTMLElement} output where the answer goes
-   * @param {HTMLElement} note the line that says who sees it
-   */
-  async function runAction(path, tool, fields, output, note) {
-    // the values, typed as the schema says; an empty field is left out
-    const args = {};
-    try {
-      for (const field of fields) {
-        const raw = field.input.value.trim();
-        if (raw === '') continue;
-        if (field.enumerated || field.type === 'boolean') args[field.name] = JSON.parse(raw);
-        else if (field.type === 'integer' || field.type === 'number') args[field.name] = Number(raw);
-        else if (field.type === 'array' || field.type === 'object') args[field.name] = JSON.parse(raw);
-        else args[field.name] = raw;
-      }
-    } catch (error) {
-      output.hidden = false;
-      output.textContent = 'A list or an object must be written as JSON.';
-      return;
-    }
-
-    // an action that changes something does it for real: the user says so first
-    if (!tool.read_only) {
-      const ok = await askDialog(`Run ${tool.name} for real?`, {
-        ok: 'Run', danger: true, text: 'This is the real action, not a simulation: what it sends, writes or deletes will happen.',
-      });
-      if (!ok) return;
-    }
-    output.hidden = false;
-    output.textContent = 'Running…';
-    const result = await call('try_connector_action', path, tool.name, args);
-    output.classList.toggle('failed', Boolean(result.error) || !result.ok);
-    output.textContent = result.error || result.text || '(empty answer)';
-    note.hidden = false;
-  }
-
-  /**
-   * Show the recipes for common connectors, in a sheet of their own.
-   */
-  async function showRecipes() {
-    const result = await call('connector_document', 'recipes');
-    if (result.error) return;
-    openSheet({ title: 'Recipes for connectors', className: 'doc-sheet',
-      body: [h('div', { class: 'sheet-body assistant-text' }, [renderMarkdown(result.text)])] });
-  }
-
-  /**
-   * Add the script as a connector after the user confirms the exact command that will run.
-   * @param {string} path the script, relative to the project
-   * @param {string} name the name of the connector
-   * @param {string} level masked or clear
-   * @param {string} command the command that starts it
-   */
-  async function addConnector(path, name, level, command) {
-    const ok = await askDialog(`Add the connector ${name}?`, {
-      ok: 'Add',
-      text: `Ombria will run ${command} outside the sandbox, with your rights, in this project only. `
-        + `${path} is protected first, so the model can read it but never change it.`,
-    });
-    if (!ok) return;
-    const result = await call('add_connector', path, name, level);
-    if (result.error) { $('connectors-note').textContent = result.error; return; }
-    $('connector-trial').hidden = true;
-    renderConnectors(result);
-    loadTree();
-  }
-
-  /**
-   * Turn a connector on or off.
-   * @param {string} name the name of the connector
-   * @param {Object} change `enabled`, true or false
-   */
-  async function changeConnector(name, change) {
-    const result = await call('change_connector', name, change.enabled, false);
-    if (result.error) { $('connectors-note').textContent = result.error; return; }
-    renderConnectors(result);
-  }
-
-  /**
-   * Remove a connector from the configuration after a confirmation; its script stays in the project.
-   * @param {string} name the name of the connector
-   */
-  async function removeConnector(name) {
-    const ok = await askDialog(`Remove the connector ${name}?`, {
-      ok: 'Remove', danger: true, text: 'Its entry is removed from the configuration; its program and files stay where they are.',
-    });
-    if (!ok) return;
-    const result = await call('change_connector', name, null, true);
-    if (result.error) { $('connectors-note').textContent = result.error; return; }
-    renderConnectors(result);
-  }
-
-  /**
-   * Create a small connector from the safe skeleton, protected from the model, and open it in the editor.
-   */
-  async function newConnector() {
-    const name = await askDialog('Name of the new connector', {
-      value: '', ok: 'Create',
-      text: 'Ombria creates scripts/NAME_mcp.py from a safe skeleton and protects it. Write its actions, read the rules at the top, then come back here and add it.',
-    });
-    if (!name) return;
-    const result = await call('new_connector', name);
-    if (result.error) { $('connectors-note').textContent = result.error; return; }
-    closeSettings();
-    await loadTree();
-    await openTab(result.path);
   }
 
   /**
@@ -4678,15 +5380,24 @@ import { createLanes } from './flowview.js';
    */
   function renderEfforts(chosen) {
     // the efforts of the selected model, from the catalog
-    const model = settingsState.models.find((item) => item.id === $('set-model').value.trim());
-    const efforts = model && model.efforts.length ? model.efforts : settingsState.efforts;
+    const efforts = effortsOf(settingsState.models, $('set-model').value.trim(), settingsState.efforts);
     const select = $('set-effort');
     clear(select);
     select.append(h('option', { value: '', text: 'model default' }));
-    for (const name of settingsState.efforts.filter((item) => efforts.includes(item))) {
-      select.append(h('option', { value: name, text: name }));
-    }
+    for (const name of efforts) select.append(h('option', { value: name, text: name }));
     select.value = efforts.includes(chosen) ? chosen : '';
+  }
+
+  /**
+   * The reasoning efforts a model accepts, or those of its provider when the catalog does not say.
+   * @param {Array<Object>} models the models of the provider
+   * @param {string} id the model
+   * @param {Array<string>} offered the efforts the provider accepts
+   * @returns {Array<string>} the efforts, in the order of the provider
+   */
+  function effortsOf(models, id, offered) {
+    const model = models.find((item) => item.id === id);
+    return model && model.efforts.length ? offered.filter((name) => model.efforts.includes(name)) : offered;
   }
 
   /**
@@ -4720,14 +5431,25 @@ import { createLanes } from './flowview.js';
   }
 
   /**
-   * Draw the models that match the search, with the selected one marked; the catalog adds prices and providers.
+   * Draw the models of the sheet that match its search.
    */
   function renderModelList() {
+    drawModels($('model-list'), settingsState, $('model-search').value, $('set-model').value.trim(), (item) => chooseModel(item.id));
+  }
+
+  /**
+   * Draw the models that match a search, with the selected one marked; the catalog adds prices and providers.
+   * @param {HTMLElement} list where the rows go
+   * @param {Object} source the `models`, and `catalog` true when they come with prices and providers
+   * @param {string} search what the user typed
+   * @param {string} selected the id of the model in use
+   * @param {function(Object): void} choose called with the model the user picks
+   */
+  function drawModels(list, source, search, selected, choose) {
     // filter by name or id, ignoring case
-    const query = $('model-search').value.trim().toLowerCase();
-    const found = settingsState.models.filter((item) => !query
+    const query = search.trim().toLowerCase();
+    const found = source.models.filter((item) => !query
       || item.id.toLowerCase().includes(query) || item.name.toLowerCase().includes(query));
-    const list = $('model-list');
     clear(list);
     if (!found.length) {
       list.append(h('div', { class: 'empty-note', text: 'No model matches.' }));
@@ -4735,11 +5457,9 @@ import { createLanes } from './flowview.js';
     }
 
     // one row per model: name and prices, then id and details, when the catalog has them
-    const selected = $('set-model').value.trim();
     for (const item of found.slice(0, MAX_LISTED_MODELS)) {
-      const choose = () => chooseModel(item.id);
       const parts = [h('span', { class: 'model-title', text: item.name })];
-      if (settingsState.catalog) {
+      if (source.catalog) {
         // strict zero retention first; providers that may keep what their filters flag are named apart
         const safety = item.safety_providers ? `${item.safety_providers} with safety retention` : '';
         const strict = item.zdr_providers ? `${item.zdr_providers} ZDR provider${item.zdr_providers === 1 ? '' : 's'}` : '';
@@ -4751,7 +5471,7 @@ import { createLanes } from './flowview.js';
         );
       }
       list.append(pressable(h('div', {
-        class: 'model-item', role: 'option', 'aria-selected': String(item.id === selected), on: { click: choose },
+        class: 'model-item', role: 'option', 'aria-selected': String(item.id === selected), on: { click: () => choose(item) },
       }, parts)));
     }
     if (found.length > MAX_LISTED_MODELS) {
@@ -4805,8 +5525,7 @@ import { createLanes } from './flowview.js';
     // the new model is shown everywhere
     settingsState.active = result.active;
     settingsState.confirmed = result.settings.privacy_confirmed;
-    state.model = result.settings.model;
-    $('st-model').textContent = state.model;
+    showModel(result.settings.model, result.settings.effort, provider.efforts);
     closeSettings();
     loadContextLimit();
   }
@@ -4817,6 +5536,128 @@ import { createLanes } from './flowview.js';
   function closeSettings() {
     $('settings').hidden = true;
     $('btn-settings').focus();
+  }
+
+  // ---------------------------------------------------------------- the model and the effort under the message box
+
+  /**
+   * Show the model in use and its effort, in the status bar and under the message box.
+   * @param {string} model the model, empty when none was chosen yet
+   * @param {?string} effort the reasoning effort, or null for the model default
+   * @param {Array<string>} efforts the efforts the active provider accepts; with none, the effort is not shown
+   */
+  function showModel(model, effort, efforts) {
+    Object.assign(state, { model, effort: effort || '', efforts });
+    $('st-model').textContent = model;
+
+    // the name without its vendor is enough here: the tooltip has all of it
+    $('btn-model').querySelector('.composer-btn-text').textContent = model.split('/').pop() || 'Choose a model';
+    $('btn-model').dataset.tip = `Model\n${model || 'No model is chosen yet.'}`;
+    $('btn-effort').querySelector('.composer-btn-text').textContent = `Effort: ${effort || 'default'}`;
+    $('btn-effort').hidden = !efforts.length;
+  }
+
+  /**
+   * Use another model or effort from the next message on; the other settings stay as they are.
+   * @param {string} model the model
+   * @param {string} effort the reasoning effort, empty for the model default
+   */
+  async function switchModel(model, effort) {
+    const result = await call('choose_model', model, effort || null);
+    if (failed(result)) return;
+    showModel(result.settings.model, result.settings.effort, state.efforts);
+    loadContextLimit();
+  }
+
+  /**
+   * Open or close a menu over a button of the composer. It ends with the way to the other model settings.
+   * @param {HTMLElement} button the button
+   * @param {Array<HTMLElement>} items the entries
+   * @param {Object} [options] the options of the menu
+   */
+  function composerMenu(button, items, options = {}) {
+    const all = h('button', { class: 'ctx-item', type: 'button', on: { click: () => { closeMenu(); openSettings(); } } }, ['More model settings…']);
+    if (!options.role) all.setAttribute('role', 'menuitem');
+    closeMenu();
+    showFloatingMenu([...items, h('div', { class: 'ctx-sep', role: 'separator' }), all], { above: button.getBoundingClientRect() }, {
+      ...options, onEscape: () => { closeMenu(); button.focus(); },
+    });
+    button.setAttribute('aria-expanded', 'true');
+  }
+
+  /**
+   * Open the list of the models of the active provider, with a search field.
+   */
+  async function openModelMenu() {
+    // a second click on the button closes the menu
+    const button = $('btn-model');
+    if (button.getAttribute('aria-expanded') === 'true') { closeMenu(); return; }
+
+    // the menu opens at once, and the list fills in when the models are known
+    let source = null;
+    const list = h('div', { class: 'model-list', role: 'listbox', 'aria-label': 'Models of the provider', 'aria-busy': 'true' }, [
+      h('div', { class: 'empty-note', text: 'Loading the models…' }),
+    ]);
+    // the effort stays when the new model accepts it, otherwise the model uses its default
+    const choose = (item) => {
+      closeMenu();
+      button.focus();
+      switchModel(item.id, effortsOf(source.models, item.id, state.efforts).includes(state.effort) ? state.effort : '');
+    };
+    const draw = () => { if (source) drawModels(list, source, search.value, state.model, choose); };
+    const search = h('input', {
+      class: 'field-input', type: 'search', placeholder: 'Search models…', 'aria-label': 'Search models', spellcheck: 'false', autocomplete: 'off',
+      on: {
+        input: draw,
+        // a click in the field is not a click outside the menu
+        click: (event) => event.stopPropagation(),
+        // Enter takes the first model found
+        keydown: (event) => {
+          if (event.key !== 'Enter' || !search.value.trim()) return;
+          event.preventDefault();
+          list.querySelector('.model-item')?.click();
+        },
+      },
+    });
+    composerMenu(button, [search, list], { role: 'dialog', label: 'Choose a model', className: 'model-menu' });
+
+    // the message of an error says what is missing; a model can still be typed in the settings
+    const result = await call('models', false);
+    list.removeAttribute('aria-busy');
+    if (result.error) {
+      list.replaceChildren(h('div', { class: 'empty-note', text: `${result.error}.` }));
+      return;
+    }
+    source = result;
+    draw();
+    list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  /**
+   * Open the list of the reasoning efforts the model accepts.
+   */
+  async function openEffortMenu() {
+    // a second click on the button closes the menu
+    const button = $('btn-effort');
+    if (button.getAttribute('aria-expanded') === 'true') { closeMenu(); return; }
+
+    // the efforts of the provider at first, then only those of the model once the catalog is read
+    const entry = (name) => h('button', {
+      class: `ctx-item${name === state.effort ? ' active' : ''}`, type: 'button', role: 'menuitemradio', 'aria-checked': String(name === state.effort),
+      'data-effort': name, on: { click: () => { closeMenu(); button.focus(); switchModel(state.model, name); } },
+    }, [name || 'model default']);
+    const items = ['', ...state.efforts].map(entry);
+    composerMenu(button, [h('div', { class: 'ctx-title', text: 'Reasoning effort' }), ...items]);
+    const result = await call('models', false);
+    if (result.error) return;
+    const accepted = effortsOf(result.models, state.model, state.efforts);
+    for (const item of items) {
+      const { effort } = item.dataset;
+      if (!effort || accepted.includes(effort)) continue;
+      // the keyboard is not lost with the entry it was on
+      if (item === document.activeElement) items[0].focus();
+      item.remove();
+    }
   }
 
   // ---------------------------------------------------------------- start
@@ -4834,6 +5675,8 @@ import { createLanes } from './flowview.js';
     }
     $('btn-term-strip').addEventListener('click', toggleTerminal);
     wireSashes();
+    wireLevelPanel();
+    $('tool-more').addEventListener('click', () => openSettings('tools'));
 
     $('tree').addEventListener('keydown', treeKey);
 
@@ -4843,6 +5686,8 @@ import { createLanes } from './flowview.js';
     addTerminal('terminal');
     activateTerminal('terminal');
     $('btn-term-new').addEventListener('click', newTerminal);
+    // before the terminal and the editor, which would take the function keys for themselves
+    document.addEventListener('keydown', runKey, true);
     $('workbench').addEventListener('keydown', tabKey);
     // the button of an empty group opens the walkthrough
     $('workbench').addEventListener('click', (event) => {
@@ -4888,17 +5733,21 @@ import { createLanes } from './flowview.js';
     $('set-provider').addEventListener('change', changeProvider);
     $('provider-test').addEventListener('click', testConnection);
     $('provider-add-save').addEventListener('click', addProvider);
-    $('connector-try').addEventListener('click', tryConnector);
+    $('tool-script').addEventListener('change', () => { $('tool-add').disabled = !$('tool-script').value; });
+    $('tool-add').addEventListener('click', () => {
+      const node = state.nodes.get($('tool-script').value);
+      if (node) changeTool(node, $('tool-mode').value);
+    });
     $('settings-tabs').addEventListener('click', (event) => {
       const button = event.target.closest('.sub-tab');
       if (button) setSettingsTab(button.dataset.pane);
     });
     $('settings-tabs').addEventListener('keydown', settingsTabKey);
-    $('connector-recipes').addEventListener('click', showRecipes);
-    $('connector-brief').addEventListener('click', (event) => {
-      if (connectorBrief) copyText(connectorBrief, event.currentTarget, 'Copy the brief for a model');
-    });
-    $('connector-new').addEventListener('click', newConnector);
+    // a change in the two tabs that need Save keeps the buttons on every tab
+    const changed = (event) => { if (event.target.closest('#settings-pane-model, #settings-pane-privacy')) settingsState.dirty = true; };
+    $('settings').addEventListener('input', changed);
+    $('settings').addEventListener('change', changed);
+    $('model-list').addEventListener('click', changed);
     $('provider-remove').addEventListener('click', removeProvider);
     $('model-search').addEventListener('input', renderModelList);
     $('set-model').addEventListener('input', () => { renderModelList(); renderEfforts($('set-effort').value); });
@@ -4915,11 +5764,15 @@ import { createLanes } from './flowview.js';
     });
     $('btn-send').addEventListener('click', sendMessage);
     $('btn-stop').addEventListener('click', () => call('stop'));
+    for (const [id, open] of [['btn-model', openModelMenu], ['btn-effort', openEffortMenu]]) {
+      $(id).append(icon('chevron', 12));
+      $(id).addEventListener('click', (event) => { event.stopPropagation(); open(); });
+    }
     // an example question goes into the box, ready to send or edit
     // the starters of any chat, also the ones in a tab of their own
     document.addEventListener('click', (event) => {
       const starter = event.target.closest('.starter');
-      if (starter) { $('prompt').value = starter.textContent; $('prompt').focus(); }
+      if (starter) { setPrompt(starter.textContent); $('prompt').focus(); }
     });
     $('mode-select').addEventListener('change', async (event) => {
       failed(await call('permission', event.target.value));
@@ -4938,7 +5791,11 @@ import { createLanes } from './flowview.js';
       if (!(event.metaKey || event.ctrlKey)) return;
       const key = event.key.toLowerCase();
       if (key === 'p' && event.shiftKey) { event.preventDefault(); openPalette(); }
-      else if (key === 'n' && !event.shiftKey) { event.preventDefault(); newChat(); }
+      // the size of the files; Ctrl with these keys belongs to the shell while a terminal has the keyboard
+      else if (FILE_SIZE_KEYS[key] !== undefined && !event.altKey && (event.metaKey || !event.target.closest?.('.xterm'))) {
+        event.preventDefault();
+        resizeFile(FILE_SIZE_KEYS[key]);
+      } else if (key === 'n' && !event.shiftKey) { event.preventDefault(); newChat(); }
       else if (key === 'm' && event.shiftKey) { event.preventDefault(); toggleMaximize(); }
       else if (key === '`') { event.preventDefault(); if (event.shiftKey) newTerminal(); else toggleTerminal(); }
       else if (key === 'w' && !event.shiftKey) {
@@ -4954,7 +5811,14 @@ import { createLanes } from './flowview.js';
       clearTimeout(chatSearchTimer);
       chatSearchTimer = setTimeout(refreshChats, 200);
     });
-    $('prompt').addEventListener('input', () => { suggestIndex = 0; updateSuggestions(); });
+    $('prompt').addEventListener('input', () => { suggestIndex = 0; updateSuggestions(); fitPrompt(); });
+    // a new width wraps the text in another way
+    let promptWidth = 0;
+    new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === promptWidth) return;
+      promptWidth = entry.contentRect.width;
+      requestAnimationFrame(fitPrompt);
+    }).observe($('prompt'));
     $('prompt').addEventListener('blur', () => { $('cmd-suggest').hidden = true; });
     $('prompt').addEventListener('keydown', (event) => {
       // while the list is open, the arrows move in it, Tab or Enter take the entry, Escape closes it
@@ -4991,11 +5855,13 @@ import { createLanes } from './flowview.js';
       addChat(errorCard(info.error));
       return;
     }
-    Object.assign(state, { project: info.project, model: info.model });
-    $('st-model').textContent = info.model;
+    state.project = info.project;
+    showModel(info.model, info.effort, info.efforts);
     // the choices that survive a restart are kept by Python: the web view forgets its own storage
     const saved = await call('preferences');
     if (!saved.error) Object.assign(state.preferences, saved.preferences);
+
+    applyFileText();
 
     // draw the first screen
     renderStatus();
@@ -5009,7 +5875,7 @@ import { createLanes } from './flowview.js';
 
     // without a key the first message fails: say so now, and where to put it
     const key = await call('api_key_status');
-    if (!key.error && !key.set && key.needs_key) showNotice(`No API key for ${key.provider} yet: open Settings (the gear) to add yours.`);
+    if (!key.error && !key.set && key.needs_key) showNotice(`Add your ${key.provider} key to start a chat.`, { label: 'Add key', run: openSettings });
 
     // the keyboard starts where the work starts: the first button of the walkthrough, or else the tree
     const start = $('welcome-pane').querySelector('.primary-btn');

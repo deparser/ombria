@@ -4,7 +4,7 @@
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 copy="${TMPDIR:-/tmp}/ombria-demo"
-config="$copy.mcp.json"
+config="$copy.tools.json"
 
 # start from a fresh copy every time
 rm -rf "$copy" "$config"
@@ -18,19 +18,12 @@ git -C "$copy" config user.email "demo@example.invalid"
 git -C "$copy" add -A
 git -C "$copy" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "Demo folder"
 
-# the agenda server of the demo is offered only in this copy, through a configuration file of its own, so that
-# ~/.ombria/mcp.json is not touched and your own servers do not appear in the demo
+# two scripts are tools only in this copy, through a list of its own, so your ~/.ombria/tools.json is not touched:
+# the budget stays in the sandbox, the agenda has internet. expiries.py is left as an ordinary script
 cd "$here/.."
-uv run python - "$copy" "$config" <<'PY'
-import json
-import sys
-
-folder, config = sys.argv[1:3]
-entry = {"command": sys.executable, "args": [f"{folder}/scripts/agenda_server.py"], "folders": [folder], "level": "masked"}
-with open(config, "w", encoding="utf-8") as file:
-    json.dump({"servers": {"agenda": entry}}, file, indent=2)
-PY
-export OMBRIA_MCP_CONFIG="$config"
+export OMBRIA_TOOLS_CONFIG="$config"
+uv run ombria --workdir "$copy" --add-tool scripts/budget.py
+uv run ombria --workdir "$copy" --add-tool scripts/agenda.py --internet
 
 # open the app on the copy
 exec uv run ombria-app --workdir "$copy"

@@ -37,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,6 +51,15 @@ TRUNCATION_MARKER = "\n[output truncated]"
 TEMP_DIR_NAME = ".ombria_tmp"
 ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
 HOME_DIR_NAME = "home"
+
+# The folder, inside the private temporary one, where the code leaves pictures for the user: its path is in the
+# environment variable ``OUTPUT_ENV``. They are read before the temporary folder is removed.
+OUTPUT_DIR_NAME = "output"
+OUTPUT_ENV = "OMBRIA_OUTPUT"
+# the formats the window can show, and how many pictures of what size are kept
+IMAGE_SUFFIXES = (".png", ".svg")
+MAX_IMAGES = 6
+MAX_IMAGE_BYTES = 2_000_000
 DEVICE_FILES = ("/dev/null", "/dev/dtracehelper", "/dev/tty", "/dev/stdout", "/dev/stderr")
 
 # Seatbelt ranks a rule on a named operation above a rule on a wildcard, whatever their order: the read rules name
@@ -122,6 +132,7 @@ class SandboxResult:
     truncated: bool = False
     changed_files: list[str] = field(default_factory=list)
     cancelled: bool = False
+    images: list[tuple[str, bytes]] = field(default_factory=list)
 
 
 def _quote(path: str) -> str:
@@ -227,6 +238,24 @@ def literal_filter(path: Path) -> str:
     """
     # the path is matched as it is, without wildcards
     return f"(literal {_quote(str(path.resolve()))})"
+
+
+def parent_filters(root: Path, paths: Iterable[Path]) -> list[str]:
+    """
+    Build the SBPL filters of the folders that hold some paths, so those folders cannot be renamed or moved.
+
+    A rule names a path: without this, code could rename the folder above a closed file and read it under a path that
+    no rule names. Only the folder itself is matched, so files can still be created inside it.
+
+    :param root: the resolved working directory, which is left out
+    :param paths: the closed or protected paths
+    :return: one filter per folder between the working directory and each path
+    """
+    # every folder once, in a stable order
+    folders = {
+        parent for path in paths for parent in path.resolve().parents if parent != root and parent.is_relative_to(root)
+    }
+    return [literal_filter(folder) for folder in sorted(folders)]
 
 
 def _too_broad(folder: Path) -> bool:
@@ -349,6 +378,9 @@ def build_profile(
     # writes to the denied filters win over the allowances above
     lines.extend(f"(deny file-write* {write_filter})" for write_filter in write_deny or [])
 
+    # the folders that hold a denied path stay where they are, or the path would change and the denial would miss it
+    lines.extend(f"(deny file-write* {item})" for item in parent_filters(root, denied_paths))
+
     # deny the secret paths last, so they win over the allowances above
     for path in denied_paths:
         lines.append(f"(deny {READ_ALL} file-write* (subpath {_quote(str(path.resolve()))}))")
@@ -421,7 +453,36 @@ def _build_env(temp_dir: Path) -> dict[str, str]:
     home = temp_dir / HOME_DIR_NAME
     home.mkdir(exist_ok=True)
     env.update({"HOME": str(home), "TMPDIR": str(temp_dir), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+
+    # where the pictures for the user go
+    output = temp_dir / OUTPUT_DIR_NAME
+    output.mkdir(exist_ok=True)
+    env[OUTPUT_ENV] = str(output)
     return env
+
+
+def _read_images(temp_dir: Path) -> list[tuple[str, bytes]]:
+    """
+    Read the pictures the code left for the user.
+
+    This runs outside the sandbox, so links are never followed: the code could point one at a file it cannot read.
+
+    :param temp_dir: the private temporary folder of the run
+    :return: ``(name, content)`` of each picture, by name; at most ``MAX_IMAGES``, none over ``MAX_IMAGE_BYTES``
+    """
+    # the folder itself must still be the one that was created, not a link put in its place
+    output = temp_dir / OUTPUT_DIR_NAME
+    if temp_dir.is_symlink() or output.is_symlink() or not output.is_dir():
+        return []
+
+    # regular files only, in a stable order
+    images = []
+    for file in sorted(output.iterdir()):
+        if file.suffix.lower() not in IMAGE_SUFFIXES or file.is_symlink() or not file.is_file():
+            continue
+        if file.stat().st_size <= MAX_IMAGE_BYTES and len(images) < MAX_IMAGES:
+            images.append((file.name, file.read_bytes()))
+    return images
 
 
 def _user_processes() -> int:
@@ -541,11 +602,12 @@ def run_sandboxed(
         stdout, out_cut = _read_capped(out_file, max_output)
         stderr, err_cut = _read_capped(err_file, max_output)
 
-    # remove the temporary folder and list what changed in the working directory
+    # keep the pictures, remove the temporary folder and list what changed in the working directory
+    images = _read_images(temp_dir)
     shutil.rmtree(temp_dir, ignore_errors=True)
     after = _snapshot(workdir)
     changed = sorted(name for name, state in after.items() if before.get(name) != state)
-    return SandboxResult(process.returncode, stdout, stderr, timed_out, out_cut or err_cut, changed, cancelled)
+    return SandboxResult(process.returncode, stdout, stderr, timed_out, out_cut or err_cut, changed, cancelled, images)
 
 
 def run_shell(command: str, workdir: Path, **kwargs) -> SandboxResult:

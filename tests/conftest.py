@@ -194,4 +194,5 @@ def no_user_config(monkeypatch, tmp_path_factory):
     """
     # a path that does not exist means "no user configuration"
     monkeypatch.setattr("ombria.policy.rules.USER_CONFIG_PATH", tmp_path_factory.getbasetemp() / "missing.toml")
-    monkeypatch.setenv("OMBRIA_MCP_CONFIG", str(tmp_path_factory.getbasetemp() / "missing-mcp.json"))
+    monkeypatch.setattr("ombria.execution.git.TRUSTED_PATH", tmp_path_factory.mktemp("trust") / "trusted.json")
+    monkeypatch.setenv("OMBRIA_TOOLS_CONFIG", str(tmp_path_factory.mktemp("tools") / "tools.json"))

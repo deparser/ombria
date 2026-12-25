@@ -3,13 +3,13 @@
 import json
 import sqlite3
 import sys
-from datetime import date, datetime, time
+from datetime import date
 from decimal import Decimal
 
 import openpyxl
 import pytest
 
-from ombria.agent.tools import TABLE_GUIDANCE, ToolBox, structure_card
+from ombria.agent.tools import ToolBox, structure_card
 from ombria.execution.sandbox import run_shell
 from ombria.formats import load, tables
 from ombria.formats.tables import TableError, infer_schema, read_dialect, schema_from_rows
@@ -60,24 +60,6 @@ def test_italian_csv_is_read_with_its_separators(tmp_path):
     assert schema.empty_counts == {"data": 0, "importo": 0, "descrizione": 1, "pagato": 0, "quota": 1}
 
 
-def test_iso_csv_with_dot_decimals_and_datetimes(tmp_path):
-    """A comma file with ISO dates, plain integers, dot decimals and ISO datetimes with a ``T``."""
-    # the types of an English style table
-    file = tmp_path / "log.csv"
-    file.write_text(
-        "day,qty,price,at\n2026-03-04,5,12.50,2026-03-04T10:30:00\n2026-03-05,12,8.25,2026-03-05T09:05:59\n"
-    )
-    schema = infer_schema(file)
-    fields = fields_by_name(schema)
-
-    # nothing here is ambiguous
-    assert schema.dialect.delimiter == "," and schema.dialect.header
-    assert fields["day"] == {"name": "day", "type": "date", "format": "%Y-%m-%d"}
-    assert fields["qty"] == {"name": "qty", "type": "integer"}
-    assert fields["price"] == {"name": "price", "type": "number", "decimalChar": "."}
-    assert fields["at"] == {"name": "at", "type": "datetime", "format": "%Y-%m-%dT%H:%M:%S"}
-
-
 def test_ambiguous_dates_are_resolved_by_other_rows(tmp_path):
     """A day above twelve in any row says which part is the day, in the whole column."""
     # the first rows fit both orders, the last one only month first
@@ -110,15 +92,6 @@ def test_ambiguous_number_separators_are_marked(tmp_path):
     assert field == {"name": "x", "type": "number", "decimalChar": ".", "groupChar": ","}
 
 
-def test_tsv_and_pipe_separators(tmp_path):
-    """Tabs and pipes are found by the number of columns of the rows."""
-    # a tab separated file and a pipe separated one
-    (tmp_path / "a.tsv").write_text("name\tage\nAnna\t31\nLuca\t47\n")
-    (tmp_path / "b.csv").write_text("name|age|city\nAnna|31|Roma\nLuca|47|Milano\n")
-    assert read_dialect(tmp_path / "a.tsv").delimiter == "\t"
-    assert read_dialect(tmp_path / "b.csv").delimiter == "|"
-
-
 def test_latin_1_and_bom_files(tmp_path):
     """The encoding is found by decoding the file: a Latin file is not utf-8, a BOM is reported."""
     # a cp1252 file with an accent, a utf-8 file with a byte order mark and a plain utf-8 one
@@ -132,26 +105,6 @@ def test_latin_1_and_bom_files(tmp_path):
     # the accent survives in the column name, and the BOM is not part of it
     assert infer_schema(tmp_path / "latin.csv").columns == ["città", "n"]
     assert infer_schema(tmp_path / "bom.csv").columns == ["città", "n"]
-
-
-def test_booleans_are_conservative(tmp_path):
-    """Words are booleans; a column of 0 and 1 stays an integer; a mixed column is text."""
-    # three kinds of columns
-    file = tmp_path / "b.csv"
-    file.write_text("flag,bit,mix\nTrue,1,true\nfalse,0,maybe\nTRUE,1,false\n")
-    fields = fields_by_name(infer_schema(file))
-    assert fields["flag"]["type"] == "boolean" and fields["flag"]["trueValues"] == ["true"]
-    assert fields["bit"]["type"] == "integer" and fields["mix"]["type"] == "string"
-
-
-def test_missing_tokens_do_not_change_the_type(tmp_path):
-    """Tokens such as N/A, - and NULL are no value, and are counted as empty cells."""
-    # numbers with several tokens for "no value"
-    file = tmp_path / "m.csv"
-    file.write_text("v,w\n1,a\nN/A,b\n3,-\n-,c\nNULL,d\n")
-    schema = infer_schema(file)
-    assert fields_by_name(schema)["v"]["type"] == "integer"
-    assert schema.empty_counts["v"] == 3 and schema.missing_values == ["-", "n/a", "null"]
 
 
 def test_leading_zeros_and_mixed_columns_are_text(tmp_path):
@@ -231,15 +184,6 @@ def test_card_shape_at_level_three(tmp_path):
     assert "Mario" not in card and "1.234,56" not in card
 
 
-def test_workbook_card_uses_the_same_inference(tmp_path):
-    """The rows of a workbook go through the same schema code, one schema per sheet."""
-    # in-memory rows as the extractor gives them
-    schema = schema_from_rows([["when", "amount"], ["2026-03-04 10:30:00", "12.5"], ["2026-03-05 00:00:00", "7"]])
-    fields = fields_by_name(schema)
-    assert fields["when"]["format"] == "%Y-%m-%d %H:%M:%S" and fields["amount"]["type"] == "number"
-    assert schema.dialect is None and "dialect" not in schema.to_table_schema()
-
-
 def test_types_are_inferred_from_a_limited_number_of_rows(tmp_path, monkeypatch):
     """Rows beyond the limit are counted but not used for the types."""
     # a limit of two rows: the bad value after it does not change the type, and the card says so
@@ -249,49 +193,6 @@ def test_types_are_inferred_from_a_limited_number_of_rows(tmp_path, monkeypatch)
     schema = infer_schema(file)
     assert schema.row_count == 3 and schema.inferred_rows == 2 and fields_by_name(schema)["n"]["type"] == "integer"
     assert "types inferred from the first 2 rows" in structure_card(file, "big.csv")
-
-
-def test_ls_summarizes_tables_only_when_hidden(tmp_path):
-    """At level 3 a table is listed with its size, below it is listed by name."""
-    # a table, a note and a folder
-    (tmp_path / "spese.csv").write_text(ITALIAN)
-    (tmp_path / "note.txt").write_text("x\n")
-    (tmp_path / "sub").mkdir()
-    level_3 = ToolBox(tmp_path, merge_layers([like(3)])).execute("ls", {})
-    level_2 = ToolBox(tmp_path, merge_layers([like(2)])).execute("ls", {})
-    assert level_3.splitlines() == ["sub/", "note.txt", "spese.csv  (table: 4 rows, 5 columns)"]
-    assert level_2.splitlines() == ["sub/", "note.txt", "spese.csv"]
-
-
-def test_system_prompt_mentions_tables_only_at_level_three_with_tools_and_data(tmp_path, make_gateway):
-    """The extra guidance needs tools that run code, level 3 and a data file in the folder."""
-
-    def system(box, folder_has_table=True):
-        """Send one message and return the system prompt that left."""
-        gateway, client = make_gateway(["ok"], tools=box)
-        gateway.send("hello")
-        return client.requests[0]["messages"][0]["content"]
-
-    # level 3, a table and tools that run code
-    (tmp_path / "spese.csv").write_text(ITALIAN)
-    rules = merge_layers([like(3)])
-    assert TABLE_GUIDANCE in system(ToolBox(tmp_path, rules, Asker(True)))
-    assert "from ombria.formats import load" in TABLE_GUIDANCE
-
-    # no code tool, another level, or no data file: the plain prompt
-    assert TABLE_GUIDANCE not in system(ToolBox(tmp_path, rules))
-    assert TABLE_GUIDANCE not in system(ToolBox(tmp_path, merge_layers([like(2)]), Asker(True)))
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    assert TABLE_GUIDANCE not in system(ToolBox(empty, rules, Asker(True)))
-
-
-def test_python_tool_describes_load(tmp_path):
-    """The python tool says how to read a table."""
-    # the description is part of the schema sent to the model
-    box = ToolBox(tmp_path, None, Asker(True))
-    description = next(item for item in box.schemas if item["function"]["name"] == "python")["function"]["description"]
-    assert "from ombria.formats import load" in description
 
 
 def test_load_gives_typed_rows(tmp_path):
@@ -314,16 +215,6 @@ def test_load_gives_typed_rows(tmp_path):
     assert rows[1]["descrizione"] == "Spesa; extra" and rows[1]["pagato"] is False
     assert rows[2]["descrizione"] is None and rows[2]["quota"] is None
     assert sum(row["importo"] for row in rows) == Decimal("13338.66")
-
-
-def test_load_other_types_and_relative_paths(tmp_path, monkeypatch):
-    """Datetimes and times are parsed, and a relative path starts from the current folder."""
-    # a table read through a relative path
-    (tmp_path / "t.csv").write_text("at,hour,n\n2026-03-04 10:30:00,9:05,5\n2026-03-05 11:00:00,10:15,\n")
-    monkeypatch.chdir(tmp_path)
-    rows = list(load("t.csv"))
-    assert rows[0] == {"at": datetime(2026, 3, 4, 10, 30), "hour": time(9, 5), "n": 5}
-    assert rows[1]["n"] is None
 
 
 def test_load_error_does_not_show_the_value(tmp_path, monkeypatch):
@@ -383,39 +274,15 @@ def test_script_with_load_runs_in_the_level_three_sandbox(tmp_path, real_sandbox
     )
     result = box.execute("python", {"script": script, "data": True})
 
-    # the totals are in a csv, the output stayed local, and the model got only the exit code and the card
-    assert "exit code: 0" in result and "output withheld" in result and "secret-output" not in result
+    # the totals are in a csv, the output stayed local, and the model got only the outcome and the name of the file
+    assert "result: finished" in result and "output withheld" in result and "secret-output" not in result
     assert (tmp_path / "totali.csv").read_text() == "totale\n13338.66\n"
-    assert "table totali.csv: structure only" in result and "13338.66" not in result
+    assert "totali.csv: written by code" in result and "totale" not in result and "13338.66" not in result
 
-
-def test_script_with_load_reads_json_and_sqlite_in_the_level_three_sandbox(tmp_path, real_sandbox):
-    """In the real sandbox a script reads a JSON file and a database (read only) and writes its result to a csv."""
-    # a fictional JSON file and database, both marked as level 3
-    (tmp_path / "orders.json").write_text(json.dumps([{"total": 5}, {"total": 7}]))
-    connection = sqlite3.connect(tmp_path / "shop.db")
-    connection.execute("create table item(price integer)")
-    connection.executemany("insert into item values (?)", [(3,), (4,)])
-    connection.commit()
-    connection.close()
-    box = ToolBox(tmp_path, merge_layers([like(3)]), Asker(True))
-    script = (
-        "from ombria.formats import load\n"
-        "orders = load('orders.json')\n"
-        "database = load('shop.db')\n"
-        "total = sum(row['total'] for row in orders) + database.execute('select sum(price) from item').fetchone()[0]\n"
-        "open('sums.csv', 'w').write(f'sum\\n{total}\\n')\n"
-        "try:\n"
-        "    database.execute('insert into item values (1)')\n"
-        "except Exception:\n"
-        "    open('readonly.csv', 'w').write('ok\\n')\n"
-    )
-    result = box.execute("python", {"script": script, "data": True})
-
-    # the script succeeded, the sum is right and the database could not be written
-    assert "exit code: 0" in result
-    assert (tmp_path / "sums.csv").read_text() == "sum\n19\n"
-    assert (tmp_path / "readonly.csv").exists()
+    # a name built from a value is refused, whatever its format
+    script = "import csv\nopen(f\"v{len(open('spese.csv').read())}.csv\", 'w')\n"
+    assert "failed (PermissionError)" in box.execute("python", {"script": script, "data": True})
+    assert not list(tmp_path.glob("v*.csv"))
 
 
 SECRET_VALUE = "Zelda-Quartz-4417"

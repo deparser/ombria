@@ -1,0 +1,28 @@
+{
+  "texts": 500,
+  "values": 1825,
+  "fully_masked": 260,
+  "partly_masked": 20,
+  "leaked_characters": 0.7644,
+  "leaked_characters_95": [
+    0.7395,
+    0.79
+  ],
+  "leaked_characters_every_label": 0.7681,
+  "masked_in_excess": 13,
+  "masked_in_excess_per_1000_words": 0.5,
+  "fully_masked_by_type": {
+    "ADDRESS": "9/250",
+    "BIRTH_DATE": "0/141",
+    "CARD": "27/35",
+    "EMAIL": "97/102",
+    "IBAN": "19/19",
+    "ID": "20/190",
+    "LOCATION": "0/174",
+    "ORG": "25/114",
+    "PERSON": "6/596",
+    "PHONE": "40/168",
+    "PLATE": "10/16",
+    "SECRET": "7/20"
+  }
+}

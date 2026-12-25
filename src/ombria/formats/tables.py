@@ -9,14 +9,17 @@ import codecs
 import csv
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from functools import cache
 from itertools import chain, islice, product
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
+
+# Opens the text of a table: a file, or a text kept in memory.
+TextSource = Callable[[], TextIO]
 
 # Formats that are tables: text ones are streamed, workbooks are read by the extractor.
 TEXT_TABLE_SUFFIXES = (".csv", ".tsv")
@@ -494,7 +497,7 @@ def detect_header(rows: list[list[str]]) -> bool:
     return not typed or any(not column.fits(cell) for column, cell in typed)
 
 
-def _column_names(cells: list[str]) -> list[str]:
+def column_names(cells: list[str]) -> list[str]:
     """
     Turn the cells of a header into column names: stripped, never empty and never repeated.
 
@@ -532,7 +535,7 @@ def schema_from_rows(
     # the names come from the header, or are numbered when there is none
     has_header = detect_header(head) if header is None else header
     width = len(head[0]) if has_header else max(len(row) for row in head)
-    names = _column_names(head[0]) if has_header else [f"column_{number}" for number in range(1, width + 1)]
+    names = column_names(head[0]) if has_header else [f"column_{number}" for number in range(1, width + 1)]
     data = chain(head[1:] if has_header else head, iterator)
 
     # read every row: count it, and look at its cells while the inference limit is not reached
@@ -648,18 +651,32 @@ def read_dialect(path: Path) -> Dialect:
     :return: the dialect
     :raises TableError: if the file cannot be read as a table
     """
-    # the encoding comes from decoding the whole file; the separator and the quote from its first lines
+    # the encoding comes from decoding the whole file, the rest from its first lines
+    encoding = _detect_encoding(path)
+    return detect_dialect(lambda: path.open(encoding=_codec(encoding), newline=""), encoding, path.suffix)
+
+
+def detect_dialect(source: TextSource, encoding: str, suffix: str) -> Dialect:
+    """
+    Detect how the text of a table is written, wherever the text comes from.
+
+    :param source: opens the text, with its line endings as they are; it is called more than once
+    :param encoding: the encoding of the file, kept in the dialect
+    :param suffix: the extension of the file, with its dot
+    :return: the dialect
+    :raises TableError: if the text cannot be read as a table
+    """
+    # the separator and the quote come from the first lines
     try:
-        encoding = _detect_encoding(path)
-        with path.open(encoding=_codec(encoding), newline="") as handle:
+        with source() as handle:
             sample = "".join(islice(handle, DIALECT_SAMPLE_ROWS))
     except UnicodeDecodeError as error:
         raise TableError("not a valid text table") from error
-    delimiter = _choose_delimiter(sample, "\t" if path.suffix.lower() == ".tsv" else None)
+    delimiter = _choose_delimiter(sample, "\t" if suffix.lower() == ".tsv" else None)
     dialect = Dialect(encoding, delimiter, _choose_quote(sample, delimiter))
 
     # the header is found by comparing the first row with the types of the next ones
-    dialect.header = detect_header(list(islice(_text_rows(path, dialect), HEADER_SAMPLE_ROWS + 1)))
+    dialect.header = detect_header(list(islice(_source_rows(source, dialect), HEADER_SAMPLE_ROWS + 1)))
     return dialect
 
 
@@ -672,9 +689,22 @@ def _text_rows(path: Path, dialect: Dialect) -> Iterator[list[str]]:
     :return: the rows as lists of cells, header included
     :raises TableError: if the file is not a valid text table; the message has no content
     """
+    # the rows of the file, opened with its encoding
+    return _source_rows(lambda: path.open(encoding=_codec(dialect.encoding), newline=""), dialect)
+
+
+def _source_rows(source: TextSource, dialect: Dialect) -> Iterator[list[str]]:
+    """
+    Stream the rows of the text of a table, skipping empty lines.
+
+    :param source: opens the text, with its line endings as they are
+    :param dialect: how it is written
+    :return: the rows as lists of cells, header included
+    :raises TableError: if the text is not a valid table; the message has no content
+    """
     # read lazily, so a large file never sits in memory
     try:
-        with path.open(encoding=_codec(dialect.encoding), newline="") as handle:
+        with source() as handle:
             for row in csv.reader(handle, delimiter=dialect.delimiter, quotechar=dialect.quote_char):
                 if row:
                     yield row

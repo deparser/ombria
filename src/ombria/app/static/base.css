@@ -68,17 +68,23 @@
   /* the four levels: the central vocabulary of the app, used only for levels */
   --lv1: #ff7b72;
   --lv2: #ffa657;
-  --lv3: #e3c04d;
+  --lv3: #f0e068;
   --lv4: #7ee787;
 
   /* type: a small scale, from the label to the page title */
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  /* the text of the files: the user changes these three, and app.js writes them */
+  --file-font: var(--mono);
+  --file-size: 13px;
+  --file-line: 20px;
   --fs-label: 11px;           /* section labels, badges */
   --fs-meta: 12px;            /* hints, metadata, code */
   --fs-body: 13px;
   --fs-title: 14px;
+  --fs-chat: 14px;            /* the messages, read more than scanned */
   --fs-lead: 15px;
+  --fs-heading: 17px;         /* the first heading of an answer */
   --fs-page: 22px;
   --fw-regular: 400;
   --fw-medium: 500;
@@ -102,6 +108,7 @@
 
   /* sizes: dense rows and compact controls, as in a code editor */
   --row-h: 22px;
+  --chat-w: 800px;            /* the column of a chat: a line stays easy to read in a wide window */
   --control-h-sm: 24px;
   --control-h: 28px;
   --chrome-h: 28px;           /* menu bar and status bar */
@@ -138,7 +145,7 @@
 /* each level sets its color and the tints derived from it; components read --c, --c-bg, --c-bd and --c-tint */
 .lv1 { --c: var(--lv1); --c-bg: #ff7b7222; --c-bd: #ff7b7266; --c-tint: #ff7b7214; }
 .lv2 { --c: var(--lv2); --c-bg: #ffa65722; --c-bd: #ffa65766; --c-tint: #ffa65714; }
-.lv3 { --c: var(--lv3); --c-bg: #e3c04d22; --c-bd: #e3c04d66; --c-tint: #e3c04d14; }
+.lv3 { --c: var(--lv3); --c-bg: #f0e06822; --c-bd: #f0e06866; --c-tint: #f0e06814; }
 .lv4 { --c: var(--lv4); --c-bg: #7ee78722; --c-bd: #7ee78766; --c-tint: #7ee78714; }
 
 /* ---------------------------------------------------------------- base elements */

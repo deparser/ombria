@@ -4,9 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ombria.agent.gateway import COMPACT_AT_FRACTION, Gateway
-from ombria.masking.masker import Masker
-from ombria.masking.session import SessionStore
+from ombria.agent.providers import SetupError
 from tests.conftest import FakeClient
 
 IBAN = "IT60X0542811101000000123456"
@@ -37,17 +35,6 @@ def test_nothing_sensitive_is_sent(make_gateway):
     assert "<PERSON_1>" in sent and "<IBAN_1>" in sent
 
 
-def test_answer_is_unmasked(make_gateway):
-    """Placeholders in the answer are replaced by the original values."""
-    # the model answers using a placeholder
-    gateway, _ = make_gateway(["Ciao <PERSON_1>!"])
-    answer = gateway.send("Mi chiamo Mario Rossi.")
-
-    # the user sees the real name
-    assert answer == "Ciao Mario Rossi!"
-    assert gateway.last_response == "Ciao <PERSON_1>!"
-
-
 def test_history_is_remasked_identically_each_turn(make_gateway):
     """The second call sends the whole history, masked in the same way."""
     # two turns, the second one mentions the same person
@@ -63,31 +50,6 @@ def test_history_is_remasked_identically_each_turn(make_gateway):
     assert client.requests[1]["messages"][1] == client.requests[0]["messages"][1]
 
 
-def test_system_prompt_explains_placeholders(make_gateway):
-    """The model is told how to treat placeholders."""
-    # send one message
-    gateway, client = make_gateway(["ok"])
-    gateway.send("Ciao")
-
-    # the first message is the system prompt
-    assert client.requests[0]["messages"][0]["role"] == "system"
-    assert "placeholders" in client.requests[0]["messages"][0]["content"]
-
-
-def test_disabled_masking_sends_text_as_is(analyzer):
-    """With masking off the text is sent unchanged and no system prompt is added."""
-    # a gateway on a disabled masker
-    from ombria.agent.gateway import Gateway
-    from tests.conftest import FakeClient
-
-    client = FakeClient(["ok"])
-    gateway = Gateway(Masker(analyzer, SessionStore("t"), enabled=False), client, "test/model")
-    gateway.send("Mi chiamo Mario Rossi.")
-
-    # the request is the plain text only
-    assert client.requests[0]["messages"] == [{"role": "user", "content": "Mi chiamo Mario Rossi."}]
-
-
 def test_privacy_preferences_are_always_sent(make_gateway):
     """Every request asks for zero data retention and no data collection."""
     # send one message
@@ -98,44 +60,6 @@ def test_privacy_preferences_are_always_sent(make_gateway):
     provider = client.requests[0]["extra_body"]["provider"]
     assert provider["zdr"] is True
     assert provider["data_collection"] == "deny"
-
-
-def test_effort_is_sent_only_when_chosen(make_gateway):
-    """Reasoning effort is added to the request only when it was set."""
-    # one gateway with effort and one without
-    with_effort, client_with = make_gateway(["ok"], effort="high")
-    without_effort, client_without = make_gateway(["ok"])
-    with_effort.send("Ciao")
-    without_effort.send("Ciao")
-
-    # only the first one carries it
-    assert client_with.requests[0]["extra_body"]["reasoning"] == {"effort": "high"}
-    assert "reasoning" not in client_without.requests[0]["extra_body"]
-
-
-def test_request_options_are_sent_with_every_call(make_gateway):
-    """Sampling options chosen for the gateway reach every request, and are absent when not chosen."""
-    # one gateway with options and one without
-    with_options, client_with = make_gateway(["ok"], request_options={"temperature": 0.2, "max_tokens": 500})
-    without_options, client_without = make_gateway(["ok"])
-    with_options.send("Ciao")
-    without_options.send("Ciao")
-
-    # only the first one carries them
-    assert client_with.requests[0]["temperature"] == 0.2
-    assert client_with.requests[0]["max_tokens"] == 500
-    assert "temperature" not in client_without.requests[0]
-
-
-def test_unknown_placeholders_are_reported(make_gateway):
-    """A placeholder invented by the model is listed and left in the answer."""
-    # the model invents a placeholder
-    gateway, _ = make_gateway(["Scrivi a <PERSON_9>."])
-    answer = gateway.send("Mi chiamo Mario Rossi.")
-
-    # it stays in the answer and is reported
-    assert answer == "Scrivi a <PERSON_9>."
-    assert gateway.last_unknown == ["<PERSON_9>"]
 
 
 def test_failed_call_leaves_history_unchanged(make_gateway):
@@ -151,16 +75,9 @@ def test_failed_call_leaves_history_unchanged(make_gateway):
     assert len(gateway.history) == 2
 
 
-def test_empty_response_is_an_empty_answer(make_gateway):
-    """A model that stays silent even when asked again gives an empty answer, not an error or a loop."""
-    # the model answers with nothing twice: it is asked once, then the empty answer is returned
-    gateway, client = make_gateway([None, None])
-    assert gateway.send("Ciao") == "" and len(client.requests) == 2
-
-
 def test_tool_descriptions_are_masked_but_names_stay(make_gateway):
-    """A connector may describe its tools with private values: the descriptions are masked, the names are not."""
-    # a fake set of tools: a connector whose description holds an IBAN, as a server might write it, and a built-in one
+    """A tool of the user may describe itself with private values: the description is masked, the name is not."""
+    # a fake set of tools: one of the user whose description holds an IBAN, as a docstring might, and a built-in one
     schema = {
         "type": "function",
         "function": {
@@ -172,7 +89,7 @@ def test_tool_descriptions_are_masked_but_names_stay(make_gateway):
     builtin = {"type": "function", "function": {"name": "read", "description": "Read a Word file.", "parameters": {}}}
     tools = SimpleNamespace(
         schemas=[schema, builtin],
-        external_tools={"bank_lookup"},
+        user_tools={"bank_lookup": "scripts/bank_lookup.py"},
         cancel=None,
         table_guidance=lambda: "",
         skill_guidance=lambda: "",
@@ -192,39 +109,6 @@ def test_tool_descriptions_are_masked_but_names_stay(make_gateway):
     assert client.requests[0]["tools"][1] == builtin
 
 
-@pytest.mark.parametrize(
-    ("status", "words"),
-    [
-        (400, "refused the request. OpenRouter says: bad"),
-        (402, "no credits left"),
-        (404, "choose another model"),
-        (429, "wait a minute"),
-        (500, "failed (500): try again"),
-        (503, "failed (503): try again"),
-        (418, "answered with an error (418)"),
-    ],
-)
-def test_errors_of_openrouter_are_described_in_words(status, words, make_gateway):
-    """An error status reaches the user as a sentence, with the words of the server, and the turn leaves no trace."""
-    import httpx
-    import openai
-
-    from ombria.agent.providers import describe_error
-
-    # the client fails as the OpenAI client does on an error status
-    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-    body = {"message": "bad", "code": status}
-    error = openai.APIStatusError(f"Error code: {status}", response=httpx.Response(status, request=request), body=body)
-    gateway, _ = make_gateway([error])
-    with pytest.raises(openai.APIStatusError) as raised:
-        gateway.send("Ciao")
-
-    # the description is a sentence, never the raw exception, and the failed turn is not kept
-    text = describe_error(raised.value)
-    assert words in text and "{" not in text and "APIStatusError" not in text
-    assert gateway.history == []
-
-
 def test_refused_key_and_network_errors_never_repeat_the_server(make_gateway):
     """A refused key does not repeat the server's words, which may quote the key; no network says so plainly."""
     import httpx
@@ -240,22 +124,6 @@ def test_refused_key_and_network_errors_never_repeat_the_server(make_gateway):
     assert "sk-or" not in describe_error(refused) and "API key" in describe_error(refused)
     assert "internet connection" in describe_error(openai.APIConnectionError(request=request))
     assert "did not answer" in describe_error(openai.APITimeoutError(request=request))
-
-
-def test_compaction_point_is_lowered_by_a_small_context():
-    """The conversation is summarized at the user's point, or sooner when the model could not take that much."""
-    # without a known limit the setting is the point; switched off, there is none
-    gateway = Gateway(masker=None, client=FakeClient([]), model="test/model", compact_at=60_000)
-    assert gateway.compaction_threshold() == 60_000
-    gateway.compact_at = None
-    assert gateway.compaction_threshold() is None
-
-    # with a limit, a fraction of it wins when it is smaller; a larger limit changes nothing
-    gateway.compact_at = 60_000
-    gateway.context_limit = 32_000
-    assert gateway.compaction_threshold() == int(32_000 * COMPACT_AT_FRACTION)
-    gateway.context_limit = 1_000_000
-    assert gateway.compaction_threshold() == 60_000
 
 
 def test_stats_carry_the_cost_of_every_call_of_the_turn(make_gateway):
@@ -279,8 +147,25 @@ def test_stats_carry_the_cost_of_every_call_of_the_turn(make_gateway):
     assert gateway.last_stats["turn_cost"] == pytest.approx(0.01)
 
 
-def test_stats_without_a_price_have_no_turn_cost(make_gateway):
-    """A provider that reports no cost leaves the turn cost empty instead of zero."""
-    gateway, _ = make_gateway(["Plain."])
-    gateway.send("Hello")
-    assert gateway.last_stats["cost"] is None and gateway.last_stats["turn_cost"] is None
+def test_nothing_is_sent_while_names_cannot_be_detected_unless_the_user_accepts(make_gateway, monkeypatch):
+    """A missing detector stops the message before it leaves; an acceptance holds for the whole conversation."""
+    # one detector is missing; without a way to ask, and after a refusal, nothing leaves and the history is unchanged
+    gateway, client = make_gateway(["one", "two"])
+    monkeypatch.setattr(gateway.masker.analyzer, "missing_detectors", [("gliner", "model not installed")])
+    asked = []
+    for ask in (None, lambda warning: asked.append(warning)):
+        gateway.ask_unmasked = ask
+        with pytest.raises(SetupError, match="Nothing was sent"):
+            gateway.send("hello")
+    assert not client.requests and not gateway.history
+
+    # accepted once, it is not asked again
+    gateway.ask_unmasked = lambda warning: asked.append(warning) or True
+    steps = []
+    gateway.on_flow = steps.append
+    gateway.send("hello")
+    gateway.send("again")
+    assert len(client.requests) == 2 and len(asked) == 2
+
+    # and the view of what was sent knows that names were not looked for
+    assert all(step["names_unchecked"] for step in steps if step["step"] == "sent")

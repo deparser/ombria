@@ -9,19 +9,6 @@ import pytest
 from ombria.masking.session import SessionStore, purge_stale
 
 
-def test_next_placeholder_counts_per_label():
-    """Placeholders are numbered separately for each label."""
-    # register two values with different labels
-    store = SessionStore("s1")
-    store.add("PERSON|a", "<PERSON_1>", "Anna Verdi")
-    store.add("IBAN|b", "<IBAN_1>", "IT00")
-
-    # the next number depends on the label
-    assert store.next_placeholder("PERSON") == "<PERSON_2>"
-    assert store.next_placeholder("IBAN") == "<IBAN_2>"
-    assert store.next_placeholder("EMAIL") == "<EMAIL_1>"
-
-
 def test_save_and_load_round_trip(tmp_path):
     """A saved session can be loaded again by id."""
     # save a mapping

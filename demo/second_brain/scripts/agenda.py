@@ -1,20 +1,23 @@
-"""A small invented agenda as an MCP server, so the demo can show how Ombria works with connectors.
+"""Read and change a small invented agenda: list, add or delete events.
 
-Ombria starts this file when the demo is opened with ``demo/run.sh``. The events are invented. Some are counted from today,
-so they are always coming up; two have the dates of the notes in ``CONTEXT.md``. The notes and the agenda disagree on
-purpose in two places, so that comparing them has something to find: the car insurance has another day here, and
-Judith Hargrove's birthday is missing. What is added or deleted is kept only while the server runs: nothing is written
-to disk.
+It is an ordinary script, and shows how a script becomes a tool of the model in Ombria. The events are invented. Some are
+counted from today, so they are always coming up; two have the dates of the notes in ``CONTEXT.md``. The notes and the
+agenda disagree on purpose in two places, so that comparing them has something to find: the car insurance has another day
+here, and Judith Hargrove's birthday is missing. The first change writes the agenda to ``agenda.json``, next to the notes.
 """
 
+import argparse
+import json
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+# Where the changes are kept: a data file, so the model sees it masked.
+STATE = Path(__file__).resolve().parent.parent / "agenda.json"
 
-# The window of ``list_events`` when no end date is given, in days.
+# The window of ``list`` when no end date is given, in days.
 DEFAULT_DAYS = 45
 
 # The shape of a time of day, so a mistaken argument is refused with a clear message.
@@ -55,7 +58,7 @@ class Event:
 
 
 class Agenda:
-    """The events of the demo, in memory."""
+    """The events, in memory."""
 
     def __init__(self, today: date) -> None:
         """
@@ -151,28 +154,71 @@ def _day(text: str, name: str) -> date:
         raise AgendaError(f"{name} is not a real date") from None
 
 
-# One agenda for the life of the server.
-AGENDA = Agenda(date.today())
-server = FastMCP("demo-agenda")
+def load(path: Path = STATE) -> Agenda:
+    """
+    Read the agenda, or make the invented one when nothing was changed yet.
+
+    :param path: the file of the changes
+    :return: the agenda
+    """
+    # the next identifier is saved too, so a deleted one is never used again
+    agenda = Agenda(date.today())
+    if path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        agenda.events = [Event(**{**item, "day": date.fromisoformat(item["day"])}) for item in saved["events"]]
+        agenda._next = saved["next"]
+    return agenda
 
 
-@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def list_events(start: str = "", end: str = "") -> str:
-    """List the events of the agenda between two days (YYYY-MM-DD). Without dates: the next 45 days."""
-    return AGENDA.list_events(start, end)
+def save(agenda: Agenda, path: Path = STATE) -> None:
+    """
+    Write the agenda after a change.
+
+    :param agenda: the agenda
+    :param path: the file of the changes
+    :return: nothing
+    """
+    # days are written as text
+    events = [{**asdict(event), "day": event.day.isoformat()} for event in agenda.events]
+    path.write_text(json.dumps({"next": agenda._next, "events": events}, indent=2) + "\n", encoding="utf-8")
 
 
-@server.tool()
-def add_event(title: str, day: str, time: str = "", place: str = "") -> str:
-    """Add an event to the agenda: a title, a day (YYYY-MM-DD), and optionally a time (HH:MM) and a place."""
-    return AGENDA.add_event(title, day, time, place)
+def main() -> int:
+    """
+    Run one command of the agenda.
 
+    :return: 0, or 1 when an argument is not valid
+    """
+    # one command at a time, each with its own options
+    parser = argparse.ArgumentParser(description="A small invented agenda.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    reading = commands.add_parser("list", help="list the events between two days; without dates, the next 45 days")
+    reading.add_argument("--start", default="", help="the first day, YYYY-MM-DD")
+    reading.add_argument("--end", default="", help="the last day, YYYY-MM-DD, included")
+    adding = commands.add_parser("add", help="add an event")
+    adding.add_argument("--title", required=True)
+    adding.add_argument("--day", required=True, help="YYYY-MM-DD")
+    adding.add_argument("--time", default="", help="HH:MM; without it the event lasts all day")
+    adding.add_argument("--place", default="")
+    commands.add_parser("delete", help="delete one event").add_argument("id", help="the id that list shows")
+    args = parser.parse_args()
 
-@server.tool()
-def delete_event(event_id: str) -> str:
-    """Delete one event of the agenda, by the id that list_events shows."""
-    return AGENDA.delete_event(event_id)
+    # only a change is written
+    agenda = load()
+    try:
+        if args.command == "list":
+            print(agenda.list_events(args.start, args.end))
+            return 0
+        if args.command == "add":
+            print(agenda.add_event(args.title, args.day, args.time, args.place))
+        else:
+            print(agenda.delete_event(args.id))
+    except AgendaError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    save(agenda)
+    return 0
 
 
 if __name__ == "__main__":
-    server.run()
+    sys.exit(main())

@@ -32,7 +32,6 @@ dependencies = [
     "xlrd>=2.0.2",
     "pywebview>=5.0",
     "pyobjc-framework-vision>=10 ; sys_platform == 'darwin'",
-    "mcp>=1.28,<2",
 ]
 
 [project.urls]
@@ -69,7 +68,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "ombria.app" = ["static/*", "static/vendor/**/*"]
-"ombria.agent" = ["connector_brief.md", "connector_recipes.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

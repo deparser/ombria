@@ -5,10 +5,12 @@ Every test works on a copy of the demo in a temporary folder, as ``demo/run.sh``
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from ombria.agent.scripts import add_tool
 from ombria.agent.tools import ToolBox
 from ombria.policy.rules import Level, load_rules
 
@@ -35,10 +37,10 @@ def test_the_levels_of_the_demo(copy):
         "1_Inbox/diary/2026-12-18.md": Level.HIDDEN,
         "1_Inbox/inbox/flight_offer_lisbon.txt": Level.MASKED,
         "1_Inbox/inbox/idea_balcony_herbs.md": Level.MASKED,
-        "scripts/agenda_server.py": Level.CLEAR,
+        "scripts/agenda.py": Level.CLEAR,
     }
     assert {name: rules.classify_path(name).level for name in levels} == levels
-    assert rules.is_protected("scripts/agenda_server.py")
+    assert rules.is_protected("scripts/agenda.py")
     assert not rules.is_protected("1_Inbox/inbox/fan_receipt.txt")
 
 
@@ -64,6 +66,28 @@ def test_the_inbox_is_filed_with_move_and_the_agent_can_see_it_in_git(copy):
     ).startswith("moved")
     status = box.execute("git", {"action": "status"})
     assert "fan_receipt.txt" in status and "diary" not in status
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["scripts/budget.py", "--year", "2027"], "total       1162.00"),
+        (["scripts/expiries.py", "--days", "100000"], "Passport"),
+    ],
+)
+def test_the_scripts_of_the_demo_run(copy, command, expected):
+    done = subprocess.run([sys.executable, *command], cwd=copy, capture_output=True, text=True, check=True)
+    assert expected in done.stdout and "X1234567" not in done.stdout
+
+
+def test_the_budget_is_a_sandbox_tool_whose_numbers_stay_here(copy):
+    add_tool(copy, "scripts/budget.py", internet=False)
+    shown, pictures = [], []
+    box = ToolBox(copy.resolve(), load_rules(copy), lambda *_: True, show_local=lambda *item: shown.append(item))
+    box.show_images = pictures.extend
+    box.offer_user_tools()
+    answer = box.execute("budget", {"data": True})
+    assert "1162" not in answer and "1162.00" in shown[-1][1] and len(pictures) == 1
 
 
 def test_the_launcher_is_valid_shell():

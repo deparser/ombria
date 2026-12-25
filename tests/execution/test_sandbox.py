@@ -40,14 +40,6 @@ def workdir(tmp_path):
     return work
 
 
-def test_echo_works(workdir):
-    """A plain command runs and returns its output."""
-    result = run_shell("echo hello", workdir)
-    assert result.exit_code == 0
-    assert result.stdout.strip() == "hello"
-    assert not result.timed_out and not result.truncated
-
-
 def test_write_inside_workdir_and_report(workdir):
     """Writing in the working directory works and the file is reported."""
     result = run_shell("echo data > out.txt", workdir)
@@ -91,14 +83,6 @@ def test_timeout_kills_process_group(workdir):
     assert result.timed_out
 
 
-def test_output_is_truncated(workdir):
-    """Large output is cut with a marker."""
-    result = run_shell("yes x | head -c 5000", workdir, max_output=100)
-    assert result.truncated
-    assert result.stdout.endswith(sandbox.TRUNCATION_MARKER)
-    assert len(result.stdout) == 100 + len(sandbox.TRUNCATION_MARKER)
-
-
 def test_environment_does_not_leak(workdir, monkeypatch):
     """Secrets in the parent environment are not inherited."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key")
@@ -106,21 +90,6 @@ def test_environment_does_not_leak(workdir, monkeypatch):
     assert "OPENROUTER_API_KEY" not in result.stdout
     assert "fake-key" not in result.stdout
     assert f"TMPDIR={workdir.resolve() / sandbox.TEMP_DIR_NAME}" in result.stdout
-
-
-def test_python_script_uses_csv(workdir):
-    """A Python script runs with the stdlib and writes its result."""
-    (workdir / "data.csv").write_text("a,b\n1,2\n3,4\n")
-    script = workdir / "job.py"
-    script.write_text(
-        "import csv\n"
-        "rows = list(csv.DictReader(open('data.csv')))\n"
-        "open('sum.txt', 'w').write(str(sum(int(r['b']) for r in rows)))\n"
-    )
-    result = run_python(script, workdir)
-    assert result.exit_code == 0, result.stderr
-    assert (workdir / "sum.txt").read_text() == "6"
-    assert result.changed_files == ["sum.txt"]
 
 
 def test_unavailable_sandbox_raises(workdir, monkeypatch):

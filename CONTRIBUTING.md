@@ -32,7 +32,7 @@ uv run ruff format src tests
 The tests need macOS, because the sandbox of scripts is tested for real. The code follows these rules:
 
 - **Invented data only** in code, tests, fixtures and screenshots.
-- **Everything that leaves goes through the masker.** Any new path from a file, a tool or a connector to the model must
+- **Everything that leaves goes through the masker.** Any new path from a file or a tool to the model must
   be masked, and needs a test that checks the clear value is not in what is sent.
 - **Style.** PEP 8, type hints, a Sphinx docstring on every module, class and function, and a short comment above each
   block of code. Everything in English.

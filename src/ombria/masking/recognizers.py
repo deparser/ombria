@@ -1,4 +1,4 @@
-"""Recognizers that find values by their shape only, without checking checksums, so a typo cannot hide a value."""
+"""Recognizers that find values by their shape and the words next to them; a wrong check digit does not hide a value."""
 
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -89,15 +89,43 @@ VAT_PATTERNS = [
 # Italian street address: a street type, one to five words of name, a house number, then optionally the postal code
 # (CAP) and the city. The keyword is case-insensitive, the city must be capitalized or in capitals.
 _STREET_TYPES = "via|viale|piazza|piazzale|corso|largo|vicolo|vico|strada|lungomare|lungotevere|contrada|borgo"
+# "via" is also "by means of": what follows it is then not a street
+_NOT_STREET = r"(?i:(?:e-?mail|mail|pec|fax|sms|web|whatsapp|telefono|phone|app)\b)"
 _NAME_WORD = r"[^\W\d_]+['\u2019]?"
 _CITY = r"[A-Z\u00C0-\u00DD][^\W\d_]+(?:['\u2019-][A-Za-z\u00C0-\u00FF]+)*"
 ADDRESS_PATTERNS = [
     re.compile(
-        rf"(?<!\w)(?i:{_STREET_TYPES})\s+(?:{_NAME_WORD}\s*){{1,5}}?,?\s*"
+        rf"(?<!\w)(?i:{_STREET_TYPES})\s+(?!{_NOT_STREET})(?:{_NAME_WORD}\s*){{1,5}}?,?\s*"
         rf"(?:(?i:n\.?|civico)\s*)?\d{{1,3}}(?:/?[A-Za-z])?"
         rf"(?:\s*,?\s*\d{{5}}(?:\s+{_CITY})?)?(?!\d)"
     ),
     re.compile(rf"(?<![\w.])\d{{5}}\s+{_CITY}"),
+    # an English address, with the number first: "1661 Coplin Avenue"
+    re.compile(
+        r"(?<![\w.,/-])\d{1,5}[A-Z]?\s+(?:[A-Z][\w'\u2019]*\s+){1,3}"
+        r"(?i:street|st|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|court|ct|terrace|highway|hwy)\b\.?"
+    ),
+    # a postal code alone, after the words that announce it
+    re.compile(
+        r"(?:\bCAP|(?i:\b(?:codice\s+postale|zip(?:\s?code)?|post\s?code|postal\s+code)))\W{1,5}"
+        r"(?P<value>\d{5}(?:-\d{4})?|[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2})(?!\w)"
+    ),
+]
+
+# Company: capitalized words followed by a legal form. The words can be a list of partners ("Bellini, Corti e Damiani
+# S.r.l."), which the models take for people, leaving the rest of the name in clear. The legal form leaves no doubt, so
+# a company wins over the people inside it.
+COMPANY_SCORE = 1.0
+_COMPANY_WORD = r"[A-Z\u00C0-\u00DD][\w'\u2019]*"
+_COMPANY_FORM = (
+    r"(?:(?i:s\.\s?r\.\s?l\.?(?:\s?s\.?)?|s\.\s?p\.\s?a\.?|s\.\s?n\.\s?c\.?|s\.\s?a\.\s?s\.?|srls?)"
+    r"|SPA|SNC|SAS|(?:&|e|and) (?:[Ff]igli|[Ss]ons|[Aa]ssociati|[Pp]artners?|Co)\b\.?"
+    r"|Ltd\b\.?|Limited|LLC|LLP|PLC|Inc\b\.?|Corp\b\.?|GmbH)"
+)
+COMPANY_PATTERNS = [
+    re.compile(
+        rf"(?<!\w){_COMPANY_WORD}(?:(?:, ?| e | ed | and | & |[ -]){_COMPANY_WORD}){{0,4}},? {_COMPANY_FORM}(?!\w)"
+    ),
 ]
 
 # Birth date: only the date written after "nato/nata ... il" is reported, as numbers or with the month name.
@@ -270,17 +298,66 @@ def is_plausible_plain_secret(value: str) -> bool:
     return not re.fullmatch(r"[0-9]{1,5}|[0-9]*[.,][0-9.,]*", value)
 
 
+# A number that a company or an office gives to a person: customer, employee, patient, policy, account, case. It has no
+# shape of its own, so it is reported only right after the words that say what it is.
+_OWNERS = (
+    r"cliente|dipendente|paziente|assistito|socio|studente|pratica|polizza|sinistro|conto(?:\s+corrente)?|"
+    r"cartella(?:\s+(?:clinica|sanitaria))?|tessera(?:\s+sanitaria)?"
+)
+_OWNERS_ENGLISH = (
+    r"customer|client|employee|emp|staff|patient|member(?:ship)?|student|policy|account|acct|case|claim|"
+    r"(?:medical|health)\s+record|insurance"
+)
+_REFERENCE_CONTEXT = (
+    rf"\b(?:(?:codice|numero|id|n\.|nr\.?)\s+(?:identificativo\s+)?(?:(?:di|della|del)\s+)?(?:{_OWNERS})"
+    rf"|(?:matricola|{_OWNERS})\s+(?:n\.|nr\.?|n\u00b0|numero)|matricola"
+    rf"|(?:{_OWNERS_ENGLISH})[\s_-]*(?:id|no\.?|number|num|code|ref(?:erence)?)|mrn)"
+)
+REFERENCE_PATTERNS = [
+    re.compile(
+        rf"(?i:{_REFERENCE_CONTEXT})(?!\w)[^\w\n]{{0,4}}(?i:(?:is|\u00e8|number|numero)\s+)?"
+        r"(?P<value>[A-Z0-9](?:[A-Z0-9]|[-/](?=[A-Z0-9])){3,29})(?![\w-])"
+    ),
+]
+REFERENCE_MIN_DIGITS = 4
+_YEAR_OR_DATE = re.compile(r"(?:19|20)\d{2}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+
+
+def is_plausible_reference(value: str) -> bool:
+    """
+    Tell whether what follows words such as "customer number" is a code, and not a date or a word in capitals.
+
+    :param value: the matched text
+    :return: True when the value has enough digits and is not a year or a date
+    """
+    # a year or a date after "case no." says when, not who
+    return sum(char.isdigit() for char in value) >= REFERENCE_MIN_DIGITS and not _YEAR_OR_DATE.fullmatch(value)
+
+
 # Italian license plate: two letters, three digits, two letters, without the letters I, O, Q and U. The shape alone
 # is too common (product codes, ids), so a context word must be within 30 characters, before or after it. Next to a
-# context word, lowercase and a space or dash inside are accepted too.
+# context word, lowercase and a space or dash inside are accepted too. After a word that can only mean a plate, any
+# short code in capitals with letters and digits is one: foreign plates have many shapes, and a letter may be wrong.
 _PLATE_LETTER = "[A-HJ-NPR-TV-Z]"
-_PLATE_CONTEXT = r"(?i:\b(?:targa|plate|auto|autovettura|veicolo|vettura|immatricolazione|license\s+plate)\b)"
+_PLATE_CONTEXT = (
+    r"(?i:\b(?:targa|targat[oaei]|plate|auto|autovettura|veicolo|vettura|immatricolazione|license\s+plate)\b)"
+)
 _PLATE_VALUE = rf"(?<![\w-])(?P<value>{_PLATE_LETTER}{{2}}[ -]?\d{{3}}[ -]?{_PLATE_LETTER}{{2}})(?![\w-])"
 PLATE_PATTERNS = [
     re.compile(rf"{_PLATE_CONTEXT}[^\n]{{0,30}}?{_PLATE_VALUE}", re.IGNORECASE),
     re.compile(
         rf"(?<![\w-])(?P<value>{_PLATE_LETTER}{{2}}\d{{3}}{_PLATE_LETTER}{{2}})(?![\w-])"
         rf"(?=[^\n]{{0,30}}{_PLATE_CONTEXT})"
+    ),
+    # the British shape, near a word about vehicles
+    re.compile(
+        r"(?i:\b(?:car|van|vehicle|driver|reg|registration)\b)[^\n]{0,30}?"
+        r"(?<![\w-])(?P<value>[A-Z]{2}\d{2} ?[A-Z]{3})(?![\w-])"
+    ),
+    re.compile(
+        r"(?i:(?<![^\W_])(?:targa|targat[oaei]|plate|vehicle\s+registration)(?![^\W_]))"
+        r"[^\n]{0,30}?(?<![\w-])(?P<value>(?=[A-Z -]{0,5}\d)(?=[\d -]{0,5}[A-Z])"
+        r"(?:[A-Z0-9]{5,8}|[A-Z0-9]{2,4}[ -][A-Z0-9]{2,4}))(?![\w-])"
     ),
 ]
 
@@ -386,9 +463,10 @@ class ShapeRecognizer(EntityRecognizer):
 
 def build_shape_recognizers() -> list[ShapeRecognizer]:
     """
-    Create the shape recognizers for Italian documents.
+    Create the shape recognizers for Italian and English documents.
 
-    :return: recognizers for fiscal codes, IBANs, VAT numbers, addresses, birth dates, phones, secrets, plates, VINs
+    :return: recognizers for fiscal codes, IBANs, VAT numbers, addresses, companies, reference codes, birth dates,
+        phones, secrets, plates and VINs
     """
     # patterns that need a validator
     secret_validators = {
@@ -408,6 +486,12 @@ def build_shape_recognizers() -> list[ShapeRecognizer]:
         ),
         ShapeRecognizer("IT_VAT_CODE", VAT_PATTERNS),
         ShapeRecognizer("ADDRESS", ADDRESS_PATTERNS),
+        ShapeRecognizer("ORGANIZATION", COMPANY_PATTERNS, score=COMPANY_SCORE),
+        ShapeRecognizer(
+            "REFERENCE_CODE",
+            REFERENCE_PATTERNS,
+            validators={pattern: is_plausible_reference for pattern in REFERENCE_PATTERNS},
+        ),
         ShapeRecognizer("BIRTH_DATE", BIRTH_DATE_PATTERNS),
         ShapeRecognizer("PHONE_NUMBER", PHONE_PATTERNS, validators=phone_validators),
         ShapeRecognizer(

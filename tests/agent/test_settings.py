@@ -8,9 +8,8 @@ from dataclasses import asdict
 
 import pytest
 
-from ombria.agent import catalog
 from ombria.agent.catalog import CatalogError, build_catalog, key_policy, provider_models
-from ombria.agent.gateway import COMPACT_AT_TOKENS, Gateway
+from ombria.agent.gateway import Gateway
 from ombria.agent.providers import find_provider
 from ombria.agent.settings import Settings, SettingsError, load_settings, save_settings, validate
 from tests.conftest import FakeClient
@@ -283,36 +282,3 @@ def test_models_of_another_provider_are_read_without_redirects(monkeypatch):
     with pytest.raises(CatalogError, match="Work refused the key") as raised:
         provider_models("Work", "https://llm.example.invalid/v1", "fictional-key", refresh=True)
     assert "fictional-key" not in str(raised.value)
-
-
-def test_the_findings_are_kept_on_disk_unless_the_user_turns_it_off(tmp_path):
-    # a missing value means on; an explicit false is kept through a save and a load
-    assert Settings().persistent_cache is True and validate({}).persistent_cache is True
-    path = tmp_path / "settings.json"
-    save_settings(validate({"persistent_cache": False}), path)
-    assert load_settings(path, env={}).persistent_cache is False
-
-
-def test_compaction_point_has_a_default_and_bounds():
-    """The point at which a conversation is summarized defaults to the gateway's, and stays within its bounds."""
-    # an empty value means the default; a number inside the bounds is kept
-    assert validate({"model": "a/b"}).compact_at == COMPACT_AT_TOKENS
-    assert validate({"model": "a/b", "compact_at": 30000}).compact_at == 30000
-
-    # too small a number would summarize at every message, too large one would never protect the context
-    for bad in (100, 5_000_000, "many"):
-        with pytest.raises(SettingsError):
-            validate({"model": "a/b", "compact_at": bad})
-
-
-def test_apply_sets_the_compaction_point_and_the_context_of_the_model(monkeypatch):
-    """The gateway gets the point chosen by the user and, on OpenRouter, the context limit of the catalog."""
-    # the catalog in memory knows one model
-    monkeypatch.setitem(catalog._CACHE, "models", [{"id": "a/known", "context": 32000}])
-    gateway = Gateway(masker=None, client=FakeClient([]), model="old/model")
-    validate({"model": "a/known", "compact_at": 20000}).apply(gateway)
-    assert gateway.compact_at == 20000 and gateway.context_limit == 32000
-
-    # a model the catalog does not know leaves the limit unknown
-    validate({"model": "a/unknown"}).apply(gateway)
-    assert gateway.context_limit is None

@@ -337,18 +337,19 @@ def resolve_in_root(root: Path, path: Path | str, must_exist: bool = True) -> Pa
 
 
 def classify_tree(
-    rules: Rules, root: Path, paths: Sequence[str] = (), skip: Collection[str] = ()
+    rules: Rules, root: Path, paths: Sequence[str] = (), skip: Collection[str] = (), enter_hidden: bool = False
 ) -> list[dict[str, Any]]:
     """
     Classify files and folders under a working folder, without reading any file content.
 
     Folders that are level 1 are listed but not entered: everything below them is level 1 too, and the default
-    secret folders such as ``.git`` can be huge.
+    secret folders such as ``.git`` can be huge. The tree the user sees enters them too: a level limits the model only.
 
     :param rules: the resolved rules
     :param root: the working folder
     :param paths: files or folders to classify, relative to the root; empty for the whole root
     :param skip: names of files and folders to leave out, with everything below them, at any depth
+    :param enter_hidden: whether to list what is inside level 1 folders; never for what the model receives
     :return: one dictionary per path with ``path``, ``is_dir``, ``level``, ``source`` and ``rule``
     :raises RulesError: if a path is outside the working folder or does not exist
     """
@@ -360,7 +361,8 @@ def classify_tree(
 
         # list the starting point itself unless it is the root, then everything below it
         found = [base] if base != root else []
-        if base.is_dir() and rules.classify_path(base.relative_to(root)).level != Level.HIDDEN:
+        entered = enter_hidden or rules.classify_path(base.relative_to(root)).level != Level.HIDDEN
+        if base.is_dir() and entered:
             for folder, subfolders, names in os.walk(base):
                 subfolders[:] = sorted(name for name in subfolders if name not in skip)
                 names = sorted(name for name in names if name not in skip)
@@ -368,7 +370,8 @@ def classify_tree(
                 subfolders[:] = [
                     name
                     for name in subfolders
-                    if rules.classify_path((Path(folder) / name).relative_to(root)).level != Level.HIDDEN
+                    if enter_hidden
+                    or rules.classify_path((Path(folder) / name).relative_to(root)).level != Level.HIDDEN
                 ]
 
         # describe each path by its name, never by its content
@@ -619,18 +622,18 @@ def _edit_paths_section(
     return before + "".join(output) + after
 
 
-def set_path_level(workdir: Path, relative: Path | str, level: Level | int | str) -> str:
+def set_path_level(workdir: Path, relative: Path | str | list[str], level: Level | int | str) -> str | list[str]:
     """
-    Assign a level to a file or folder in ``<workdir>/.ombria.toml``, or remove its manual assignment.
+    Assign a level to files and folders in ``<workdir>/.ombria.toml``, or remove their manual assignment.
 
     Only the lists of ``[paths]`` that change are rewritten; comments, blank lines and the rest of the file are kept. A folder becomes ``folder/**``.
     The glob is anchored at the working folder: a file in the root affects only that file, not a file with the same
     name in a subfolder. Write ``**/name`` by hand to match at any depth.
 
     :param workdir: the working folder
-    :param relative: the file or folder, relative to the working folder
+    :param relative: the file or folder, or a list of them, relative to the working folder
     :param level: 1, 2, 3 or 4, or ``auto`` to remove the manual assignment
-    :return: the glob that was written, or the one that was removed
+    :return: the glob written or removed, a list of them for a list of paths; nothing is written if one is refused
     :raises RulesError: if the path is outside the folder or missing, the level is not valid, the path is protected
         by default, or the file cannot be rewritten safely
     """
@@ -638,30 +641,34 @@ def set_path_level(workdir: Path, relative: Path | str, level: Level | int | str
     auto = str(level).lower() == "auto"
     if not auto and str(level) not in {str(int(item)) for item in Level}:
         raise RulesError("level must be 1, 2, 3, 4 or auto")
+    # every path is checked before anything is written
     root = workdir.resolve()
-    target = (root / relative).resolve()
-    if target == root or not target.is_relative_to(root) or not target.exists():
-        raise RulesError(f"not inside the working folder: {relative}")
-    path = target.relative_to(root).as_posix()
+    globs = []
+    for item in relative if isinstance(relative, list) else [relative]:
+        target = (root / item).resolve()
+        if target == root or not target.is_relative_to(root) or not target.exists():
+            raise RulesError(f"not inside the working folder: {item}")
+        path = target.relative_to(root).as_posix()
 
-    # the default secret paths cannot be moved to another level
-    if not auto and Rules().classify_path(path).source == SOURCE_DEFAULT_GLOB:
-        raise RulesError(f"{path} is hidden by default (level 1) and cannot change level")
+        # the default secret paths cannot be moved to another level
+        if not auto and Rules().classify_path(path).source == SOURCE_DEFAULT_GLOB:
+            raise RulesError(f"{path} is hidden by default (level 1) and cannot change level")
+        globs.append(glob_escape(path) + ("/**" if target.is_dir() else ""))
 
-    # read the current lists, and drop every spelling of this path from all of them
+    # read the current lists, and drop every spelling of these paths from all of them
     config_path = root / PROJECT_CONFIG_NAME
     layer = _read_layer(config_path)
-    glob = glob_escape(path) + ("/**" if target.is_dir() else "")
+    dropped = {_normal_glob(glob) for glob in globs}
     keys = {
-        key: [item for item in _string_list(layer, "paths", key) if _normal_glob(item) != _normal_glob(glob)]
+        key: [item for item in _string_list(layer, "paths", key) if _normal_glob(item) not in dropped]
         for key in PATH_KEYS
     }
 
-    # add it to the chosen list, and write the lists back
+    # add them to the chosen list, and write the lists back
     if not auto:
-        keys[f"level{int(level)}"].append(glob)
+        keys[f"level{int(level)}"].extend(globs)
     _write_path_lists(config_path, layer, keys)
-    return glob
+    return globs if isinstance(relative, list) else globs[0]
 
 
 def rename_path_levels(workdir: Path, old: str, new: str) -> int:

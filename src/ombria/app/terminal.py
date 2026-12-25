@@ -16,13 +16,31 @@ import termios
 import threading
 from pathlib import Path
 
-from ombria.config.files import without_key_variables
+from ombria.config.files import CONFIG_DIR, without_key_variables, write_private_file
 
 log = logging.getLogger("ombria.terminal")
 
 READ_BYTES = 65536
 MAX_PENDING_CHARS = 1_000_000
 DEFAULT_SIZE = (80, 24)
+
+# a folder of small commands, added after the user's own PATH: macOS has `python3` but no `python`
+SHIM_DIR = CONFIG_DIR / "bin"
+PYTHON_SHIM = '#!/bin/sh\nexec python3 "$@"\n'
+
+
+def _install_shims(folder: Path) -> None:
+    """
+    Write the ``python`` command that runs ``python3``.
+
+    :param folder: the folder of the commands
+    :return: nothing
+    """
+    # written once; the program is looked up on the PATH when it runs, so an activated environment still wins
+    shim = folder / "python"
+    if not shim.is_file() or shim.read_text() != PYTHON_SHIM:
+        write_private_file(shim, PYTHON_SHIM)
+    shim.chmod(0o700)
 
 
 def _become_controlling_terminal() -> None:
@@ -59,6 +77,7 @@ class Terminal:
         self._master = -1
         self._pending: list[str] = []
         self._size = 0
+        self._typed = False
         self._lock = threading.Lock()
 
     @property
@@ -69,6 +88,21 @@ class Terminal:
         :return: true while the shell runs
         """
         return self._process is not None and self._process.poll() is None
+
+    @property
+    def busy(self) -> bool:
+        """
+        Whether a program started from the shell has the terminal, so that keys go to it and not to the shell.
+
+        :return: true while a program runs in the foreground
+        """
+        # a shell nothing was typed into may still be running its own startup files, which is not a user's program
+        if not (self.alive and self._typed):
+            return False
+        try:
+            return os.tcgetpgrp(self._master) != self._process.pid
+        except OSError:
+            return False
 
     def open(self, cols: int, rows: int) -> None:
         """
@@ -90,6 +124,14 @@ class Terminal:
         self.resize(cols, rows)
         env = without_key_variables(os.environ)
         env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+
+        # last on the PATH: it only answers when the computer has no `python` of its own
+        try:
+            _install_shims(SHIM_DIR)
+            env["PATH"] = os.pathsep.join(filter(None, [env.get("PATH", os.defpath), str(SHIM_DIR)]))
+        except OSError as error:
+            log.warning("cannot write the python command: %s", error)
+        self._typed = False
 
         # macOS has no thread-safe way to give the child a controlling terminal; the hook only makes two system
         # calls, with no Python lock involved, so it cannot deadlock in the child
@@ -159,6 +201,7 @@ class Terminal:
         if not self.alive:
             raise ValueError("the terminal is not running")
         payload = data.encode("utf-8")
+        self._typed = self._typed or bool(payload)
         while payload:
             written = os.write(self._master, payload)
             payload = payload[written:]

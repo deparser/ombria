@@ -5,6 +5,7 @@ The web view of the window forgets its own storage when it closes, so these choi
 """
 
 import json
+from collections.abc import Collection
 from pathlib import Path
 
 from ombria.config.files import CONFIG_DIR, write_private_file
@@ -12,10 +13,29 @@ from ombria.config.files import CONFIG_DIR, write_private_file
 PREFERENCES_PATH = CONFIG_DIR / "preferences.json"
 
 # the choices the window may save, with their value until the user changes them
-DEFAULTS: dict[str, bool] = {"show_walkthrough": True}
+DEFAULTS: dict[str, bool | int | str] = {"show_walkthrough": True, "file_font": "system", "file_font_size": 13}
+
+# the values each choice may have; the window has the same fonts and the same limits
+ALLOWED: dict[str, Collection[bool | int | str]] = {
+    "show_walkthrough": (True, False),
+    "file_font": ("system", "menlo", "monaco", "courier", "sans", "serif"),
+    "file_font_size": range(9, 33),
+}
 
 
-def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, bool]:
+def _is_allowed(name: str, value: object) -> bool:
+    """
+    Tell whether a choice may have a value.
+
+    :param name: the choice, one of ``DEFAULTS``
+    :param value: the value to check
+    :return: true when it has the right type and is one of the allowed values
+    """
+    # the type is compared too, because in Python ``True == 1``
+    return type(value) is type(DEFAULTS[name]) and value in ALLOWED[name]
+
+
+def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, bool | int | str]:
     """
     Read the saved choices of the window.
 
@@ -29,25 +49,24 @@ def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, bool]:
         found = {}
     if not isinstance(found, dict):
         found = {}
-    return {name: found[name] if isinstance(found.get(name), bool) else default for name, default in DEFAULTS.items()}
+    return {name: found[name] if _is_allowed(name, found.get(name)) else default for name, default in DEFAULTS.items()}
 
 
-def save_preference(name: str, value: bool, path: Path = PREFERENCES_PATH) -> dict[str, bool]:
+def save_preference(name: str, value: bool | int | str, path: Path = PREFERENCES_PATH) -> dict[str, bool | int | str]:
     """
     Save one choice of the window, keeping the others.
 
     :param name: the choice, one of ``DEFAULTS``
-    :param value: true or false
+    :param value: one of its values in ``ALLOWED``
     :param path: the file where they are kept
     :return: all the choices after the change
-    :raises ValueError: if the name is unknown or the value is not a boolean
+    :raises ValueError: if the name is unknown or the value is not allowed
     """
-    # only the known names and real booleans are saved
+    # only the known names and values are saved
     if name not in DEFAULTS:
         raise ValueError(f"unknown preference: {name}")
-    if not isinstance(value, bool):
-        # the window turns a ValueError into an error message, so a wrong type raises it too
-        raise ValueError(f"{name} must be true or false")  # noqa: TRY004
+    if not _is_allowed(name, value):
+        raise ValueError(f"not a valid value for {name}")
     choices = {**load_preferences(path), name: value}
     write_private_file(path, json.dumps(choices, indent=2) + "\n")
     return choices

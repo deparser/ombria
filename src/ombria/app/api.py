@@ -5,7 +5,9 @@ public method returns plain JSON data and never raises: a failure comes back as 
 kept in private attributes, because the window exposes only the public ones.
 """
 
+import base64
 import functools
+import hashlib
 import itertools
 import logging
 import queue
@@ -13,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -38,6 +41,20 @@ from ombria.agent.providers import (
     privacy_kind,
     provider_key_source,
 )
+from ombria.agent.scripts import (
+    NOT_REMEMBERED,
+    PROGRAMS,
+    ToolScriptError,
+    add_tool,
+    allow_command,
+    describe_user_tools,
+    forget_commands,
+    is_allowed,
+    load_user_tools,
+    remove_tool,
+    tool_description,
+    tools_config_path,
+)
 from ombria.agent.settings import (
     EFFORTS,
     SETTINGS_PATH,
@@ -52,6 +69,7 @@ from ombria.app.chats import CHATS_DIR, ChatStore, project_folder
 from ombria.app.checkpoints import Checkpoints
 from ombria.app.preferences import PREFERENCES_PATH, load_preferences, save_preference
 from ombria.app.recent import RECENT_PATH, load_recent, remember_folder
+from ombria.app.runner import DEBUG_COMMANDS, run_command
 from ombria.app.terminal import Terminal
 from ombria.core.config import (
     CONFIG_DIR,
@@ -62,6 +80,19 @@ from ombria.core.config import (
     save_api_key,
 )
 from ombria.core.execution import check_workdir
+from ombria.core.formats import (
+    EDITABLE_WORKBOOK_SUFFIX,
+    TABLE_SUFFIXES,
+    WORKBOOK_SUFFIXES,
+    PreviewError,
+    TableError,
+    apply_edit,
+    preview_kind,
+    read_sheets,
+    render_preview,
+    why_read_only,
+    workbook_bytes,
+)
 from ombria.core.masking import (
     DEFAULT_BASE_DIR,
     PRIORITY_CHANGED,
@@ -81,6 +112,7 @@ from ombria.core.policy import (
     LEVEL_MEANINGS,
     LEVEL_NAMES,
     NOISY_NAMES,
+    PROJECT_CONFIG_NAME,
     SOURCE_DEFAULT_GLOB,
     Level,
     Rules,
@@ -96,7 +128,6 @@ from ombria.engine import (
     BINARY_SUFFIXES,
     PRIVACY_PREFERENCES,
     Confirm,
-    ConnectorError,
     Gateway,
     ShowLocal,
     ToolBox,
@@ -104,21 +135,9 @@ from ombria.engine import (
     TurnCancelled,
     assemble_gateway,
     build_client,
-    change_connector,
-    connector_command,
-    connector_document,
-    connectors_config_path,
     describe_error,
     format_request,
-    new_connector,
-    probe_connector,
-    protect_connector,
-    reset_shared_connectors,
-    save_connector,
-    script_entry,
-    shared_connectors,
     summary_parts,
-    try_connector_action,
 )
 from ombria.execution.git import Git
 
@@ -126,15 +145,17 @@ CONFIRM_TIMEOUT_SECONDS = 300.0
 # the flow view keeps the latest steps only
 MAX_FLOW_STEPS = 500
 
+# the group of the user's own tools with internet
+TOOL_GROUP = "your tools"
+
 PERMISSION_MODES = {
     "ask": frozenset(),
     "edits": frozenset({"file changes"}),
-    "auto": frozenset({"file changes", "code", "connector actions", "git actions"}),
+    "auto": frozenset({"file changes", "code", "git actions"}),
     "readonly": frozenset(),
 }
 
 AUTO_GROUPS = {
-    "connector": "connector actions",
     "run": "code",
     "create": "file changes",
     "overwrite": "file changes",
@@ -142,14 +163,20 @@ AUTO_GROUPS = {
     "move": "file changes",
     "copy": "file changes",
     "git": "git actions",
+    # in no mode: these leave the sandbox, so each command is asked until the user stops the question for it
+    "tool": TOOL_GROUP,
 }
 # what is kept with a chat to draw it again; the results of scripts too, cut to a size that keeps the file small
-TRANSCRIPT_TYPES = ("assistant", "tool", "tool_end", "error", "stopped", "compacted", "local")
+TRANSCRIPT_TYPES = ("assistant", "tool", "tool_end", "error", "stopped", "compacted", "local", "images")
 MAX_SAVED_RESULT_CHARS = 20_000
 
 # the events that mean a turn left nothing in the conversation
 FAILED_TURN_EVENTS = ("error", "stopped")
 MAX_EDITABLE_BYTES = 2_000_000
+
+# the table view shows the first rows of a table, and reads no table bigger than this
+MAX_TABLE_VIEW_ROWS = 1000
+MAX_TABLE_VIEW_BYTES = 20_000_000
 
 # limits of the search, so a huge project cannot freeze the window
 MAX_SEARCH_BYTES = 1_000_000
@@ -162,6 +189,11 @@ MAX_ANALYZED_BYTES = 1_000_000
 MAX_BACKGROUND_BYTES = 200_000
 # a pass over fewer files than this is too short to be worth a bar in the status line
 MIN_FILES_WITH_PROGRESS = 5
+
+# how long an interrupted program has to reach the prompt of the debugger before it is told to quit
+STOP_PAUSE_SECONDS = 0.3
+# how long a stopped program has to end, so that a restart finds the shell free
+STOP_WAIT_SECONDS = 2.0
 FIRST_ANALYZED_NAMES = ("AGENTS.md", "README.md")
 MAX_SUMMARY_CHARS = 120
 MAX_TREE_ENTRIES = 5000
@@ -193,7 +225,7 @@ def _guarded(method: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(self: "AppApi", *args: Any, **kwargs: Any) -> Any:
         try:
             return method(self, *args, **kwargs)
-        except (RulesError, ValueError, CatalogError, ConnectorError) as error:
+        except (RulesError, ValueError, CatalogError, PreviewError, ToolScriptError) as error:
             return {"error": str(error)}
         except OSError as error:
             return {"error": error.strerror or type(error).__name__}
@@ -203,6 +235,22 @@ def _guarded(method: Callable[..., Any]) -> Callable[..., Any]:
 
 # The local page of the window and the start screen.
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _as_text(data: bytes) -> str | None:
+    """
+    Read bytes as text.
+
+    :param data: the content of a file
+    :return: the text, or None when it is not UTF-8 text
+    """
+    # a zero byte is valid UTF-8, but no text file has one
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def window_title(root: Path) -> str:
@@ -373,6 +421,9 @@ class RunObserver:
         """
         # describe the call with its main argument, masked, because the list is also what the model was told
         raw = str(arguments.get(SUMMARY_KEYS.get(name, ""), ""))
+        # a tool of the user is told apart by its command line, such as "add --day ..."
+        if not raw and isinstance(arguments.get("args"), list):
+            raw = " ".join(str(item) for item in arguments["args"])
         first_line = (raw.strip().splitlines() or [""])[0]
         summary = self._mask(first_line)[:MAX_SUMMARY_CHARS]
         run = {"id": next(self._counter), "kind": name, "cmd": summary, "status": "running", "note": ""}
@@ -564,6 +615,7 @@ class AppApi:
         self._detector_warning = ""
         self._loading_models = False
         self._flow: list[dict[str, Any]] = []
+        self._flow_dropped = 0
         self._flow_generation = 0
         self._flow_window: Any = None
         self._checkpoints = Checkpoints(self._root.resolve())
@@ -619,14 +671,20 @@ class AppApi:
         """
         Describe the project for the first screen.
 
-        :return: the folder name and the model; it also starts the background analysis
+        :return: the folder name, the ``model``, its reasoning ``effort`` (None for the model default) and the
+            ``efforts`` the provider accepts; it also starts the background analysis
         """
         # the worker finds the files of the project by itself, in its own thread, and analyzes them in the background
         if self._background:
             self._worker.start()
 
-        # the window needs only these two facts to draw itself
-        return {"project": self._root.name, "model": self._model}
+        # the window needs only these facts to draw itself
+        return {
+            "project": self._root.name,
+            "model": self._model,
+            "effort": self._settings.effort,
+            "efforts": list(PRESETS[self._provider.preset].efforts),
+        }
 
     @_guarded
     def levels(self) -> list[dict[str, Any]]:
@@ -644,21 +702,25 @@ class AppApi:
         Classify the working folder and return it as a tree. No file content is read.
 
         Noisy folders such as ``.venv`` are left out, folders come before files and each group is sorted by name
-        ignoring case. A folder has no level, because its files can differ: it only says whether the user wrote a
-        rule on it. At most ``MAX_TREE_ENTRIES`` entries are returned.
+        ignoring case. What is inside a level 1 folder is listed too: a level limits the model, not the user. A folder
+        has no level, because its files can differ: it only says whether the user wrote a rule on it. At most
+        ``MAX_TREE_ENTRIES`` entries are returned, the ones nearest to the root first.
 
         :return: the root, with nested ``children`` and ``more`` (entries not returned); each file has ``name``,
             ``path``, ``is_dir``, ``level``, ``source``, ``rule`` and ``locked`` (a default secret file, whose level
-            cannot change); each folder has ``name``, ``path``, ``is_dir``, ``locked``, ``has_rule`` and
-            ``rule_level`` (the level of the rule written for the folder, or None)
+            cannot change), and a script also ``tool`` (``no``, ``sandbox`` or ``internet``); each folder has ``name``,
+            ``path``, ``is_dir``, ``locked``, ``has_rule`` and ``rule_level`` (the level of the rule written for the
+            folder, or None)
         """
         # classify everything below the root, parents before children, and cut what is too much
         root: dict[str, Any] = {"name": self._root.name, "path": "", "is_dir": True, "children": [], "more": 0}
         nodes: dict[str, dict[str, Any]] = {"": root}
-        entries = classify_tree(self._rules, self._root, skip=NOISY_NAMES)
+        entries = classify_tree(self._rules, self._root, skip=NOISY_NAMES, enter_hidden=True)
+        entries.sort(key=lambda entry: entry["path"].count("/"))
         root["more"] = max(0, len(entries) - MAX_TREE_ENTRIES)
 
         # attach each entry to its parent folder
+        user_tools = load_user_tools(self._root)
         for entry in entries[:MAX_TREE_ENTRIES]:
             locked = entry["source"] == SOURCE_DEFAULT_GLOB
             node = {
@@ -676,6 +738,9 @@ class AppApi:
                 )
             else:
                 node.update(level=entry["level"], source=entry["source"], rule=entry["rule"])
+                if Path(entry["path"]).suffix.lower() in PROGRAMS:
+                    tool = user_tools.get(entry["path"])
+                    node["tool"] = "no" if tool is None else "internet" if tool["internet"] else "sandbox"
             nodes[entry["path"]] = node
             parent_path = Path(entry["path"]).parent.as_posix()
             nodes.get("" if parent_path == "." else parent_path, root)["children"].append(node)
@@ -687,25 +752,130 @@ class AppApi:
         return root
 
     @_guarded
-    def set_level(self, path: str, level: int | str) -> dict[str, Any]:
+    def set_level(self, path: str | list[str], level: int | str) -> dict[str, Any]:
         """
-        Assign a level to a file or folder in the project file, or ``auto`` to remove the assignment.
+        Assign a level to files or folders in the project file, or ``auto`` to remove the assignment.
 
-        :param path: the file or folder, relative to the working folder
+        :param path: the file or folder, or a list of them, relative to the working folder
         :param level: 1, 2, 3, 4 or ``auto``
-        :return: the glob that was written
+        :return: the ``rule``, the glob written, or the list of them
         """
         # write the rule, then use it from now on, also in the running conversation
         glob = set_path_level(self._root, path, level)
         self._apply_rules(load_rules(self._root))
         return {"rule": glob}
 
+    @_guarded
+    def set_tool(self, path: str, mode: str) -> dict[str, Any]:
+        """
+        Make a script a tool of the model, or an ordinary file again. Only the user calls this.
+
+        :param path: the script, relative to the working folder
+        :param mode: ``no``, ``sandbox`` or ``internet``, which also protects its folder from the model
+        :return: ``protected``, the globs that were added to the project file
+        :raises ValueError: if the mode is unknown
+        """
+        # the open conversation gets the new list at once, and the rules when the folder became protected
+        if mode not in {"no", "sandbox", "internet"}:
+            raise ValueError(f"unknown mode: {mode}")
+        added: list[str] = []
+        if mode == "no":
+            remove_tool(self._root, path)
+        else:
+            added = add_tool(self._root, path, mode == "internet")
+            if added:
+                self._apply_rules(load_rules(self._root))
+        with self._lock:
+            if self._gateway is not None and self._gateway.tools is not None:
+                self._gateway.tools.offer_user_tools()
+        return {"protected": added}
+
+    @_guarded
+    def user_tools(self) -> dict[str, Any]:
+        """
+        List the scripts of the project the user made tools, for the settings.
+
+        :return: ``tools``, as in :func:`ombria.agent.scripts.describe_user_tools` with the ``name`` the model uses and
+            ``about``, what the script says of itself; and the ``path`` of the file that keeps the list
+        """
+        # the names come from the same code that offers them, so the window shows the ones the model gets
+        box = ToolBox(self._root, self._rules, lambda *_: False)
+        box.offer_user_tools()
+        names = {path: name for name, path in box.user_tools.items()}
+        rows = [
+            {**row, "name": names.get(row["path"], ""), "about": tool_description(self._root / row["path"])}
+            for row in describe_user_tools(self._root)
+        ]
+        return {"tools": rows, "path": str(tools_config_path())}
+
+    @_guarded
+    def ask_tool_again(self, path: str) -> dict[str, Any]:
+        """
+        Ask again before every command of a tool, also those the user stopped the question for.
+
+        :param path: the script, relative to the working folder
+        :return: the same as :meth:`user_tools`
+        """
+        # the list is read again at each call of the model, so this counts at once
+        forget_commands(self._root, path)
+        return self.user_tools()
+
+    @_guarded
+    def export_picture(self, name: str, data: str, open_it: bool = False) -> dict[str, Any]:
+        """
+        Open a picture of a chart in the viewer of the computer, or save it where the user chooses.
+
+        Only PNG is accepted: the window draws an SVG into one first, because an SVG written by the code of the model
+        could run a script, with the network, when a browser opens it. A picture saved inside the project holds values
+        of the data, so it is hidden from the model (level 1).
+
+        :param name: the name of the picture, which only suggests the file name
+        :param data: the PNG as a ``data:`` URL
+        :param open_it: true to open a temporary copy, false to ask where to save
+        :return: ``{"ok": true}``, with ``path`` after a save and ``hidden`` when it is inside the project
+        :raises ValueError: if the data is not a PNG
+        """
+        # the bytes must really be a PNG
+        prefix = "data:image/png;base64,"
+        content = base64.b64decode(data[len(prefix) :]) if data.startswith(prefix) else b""
+        if not content.startswith(b"\x89PNG"):
+            raise ValueError("only PNG pictures can be saved")
+        filename = f"{Path(name).stem or 'chart'}.png"
+
+        # a copy in a private temporary folder, opened by the viewer of the system
+        if open_it:
+            copy = Path(tempfile.mkdtemp(prefix="ombria-chart-")) / filename
+            copy.write_bytes(content)
+            subprocess.run(["/usr/bin/open", str(copy)], check=False)
+            return {"ok": True}
+
+        # the user chooses the place
+        if self._window is None:
+            raise ValueError("there is no window to choose a place from")
+        import webview
+
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.SAVE, directory=str(Path.home() / "Downloads"), save_filename=filename
+        )
+        if not chosen:
+            return {"ok": True}
+        target = Path(chosen if isinstance(chosen, str) else chosen[0]).resolve()
+
+        # inside the project the rule comes before the content, so the model never finds it readable
+        hidden = target.is_relative_to(self._root.resolve())
+        if hidden:
+            target.touch()
+            set_path_level(self._root, target.relative_to(self._root.resolve()).as_posix(), 1)
+            self._apply_rules(load_rules(self._root))
+        target.write_bytes(content)
+        return {"ok": True, "path": str(target), "hidden": hidden}
+
     # ------------------------------------------------------------------ search and protection rules
 
     @_guarded
     def search(self, query: str, case: bool = False, regex: bool = False) -> dict[str, Any]:
         """
-        Search the text files of the project for the user. Level 1 files are skipped, like for the model.
+        Search the text files of the project for the user, whatever their level: the results stay in the window.
 
         :param query: the text, or a regular expression
         :param case: true to match the case
@@ -721,7 +891,7 @@ class AppApi:
         except re.error as error:
             raise ValueError(f"not a valid expression: {error}") from error
 
-        # walk the project like the tree does, without the noise folders, and without level 1 paths
+        # walk the project like the tree does, without the noise folders
         found: list[dict[str, Any]] = []
         total = 0
         truncated = False
@@ -731,9 +901,7 @@ class AppApi:
                 continue
             name = relative.as_posix()
             level = self._rules.classify_path(name).level
-            if level == Level.HIDDEN or path.suffix.lower() in BINARY_SUFFIXES:
-                continue
-            matches = self._search_file(path, pattern)
+            matches = [] if path.suffix.lower() in BINARY_SUFFIXES else self._search_file(path, pattern)
             by_name = bool(pattern.search(path.name))
             if not matches and not by_name:
                 continue
@@ -778,23 +946,42 @@ class AppApi:
         """
         Describe the repository of the project for the status bar and the source control panel.
 
-        :return: the status of :meth:`ombria.execution.git.Git.status`, with each file's level
+        :return: the status of :meth:`ombria.execution.git.Git.status`, with each file's ``level`` and ``locked``
         """
-        # the level of each file is added, so the panel can lock the ones that are never staged
+        # the level of each file is added, so the panel can lock credentials and ask before staging a hidden file
         status = self._git.status()
         for key in ("staged", "changes"):
             for item in status.get(key, []):
-                item["level"] = int(self._rules.classify_path(item["path"]).level)
+                classification = self._rules.classify_path(item["path"])
+                item["level"] = int(classification.level)
+                item["locked"] = classification.source == SOURCE_DEFAULT_GLOB
         return status
 
     @_guarded
-    def git_stage(self, paths: list[str] | None = None) -> dict[str, Any]:
+    def git_trust(self) -> dict[str, Any]:
         """
-        Stage files, or every changed file when no path is given. Level 1 files are never staged.
+        Let git run the programs that this repository names in its own settings and hooks, as they are now.
 
-        :param paths: the files, or None for all
         :return: the new status
-        :raises ValueError: if a given file is level 1
+        """
+        # the window listed them to the user before this call
+        self._git.trust()
+        if self._gateway is not None and self._gateway.tools is not None:
+            self._gateway.tools.offer_git()
+        return self.git_status()
+
+    @_guarded
+    def git_stage(self, paths: list[str] | None = None, confirmed: bool = False) -> dict[str, Any]:
+        """
+        Stage files, or every changed file when no path is given.
+
+        A commit can leave this computer with a push, so a credentials file is never staged, and a file the user hid is
+        staged only by name and after a confirmation.
+
+        :param paths: the files, or None for all, which leaves every level 1 file out
+        :param confirmed: whether the user confirmed the level 1 files among ``paths``
+        :return: the new status
+        :raises ValueError: if a given file holds credentials, or is level 1 and not confirmed
         """
         # secrets and credentials must not end up in a commit by one click
         status = self._git.status()
@@ -802,10 +989,14 @@ class AppApi:
         allowed = []
         for path in wanted:
             resolve_in_root(self._root, path, must_exist=False)
-            if self._rules.classify_path(path).level == Level.HIDDEN:
-                if paths is not None:
-                    raise ValueError(f"level 1 files are never staged: {path}")
-                continue
+            classification = self._rules.classify_path(path)
+            if classification.level == Level.HIDDEN:
+                if paths is None:
+                    continue
+                if classification.source == SOURCE_DEFAULT_GLOB:
+                    raise ValueError(f"credentials files are never staged: {path}")
+                if not confirmed:
+                    raise ValueError(f"level 1 files are staged only after a confirmation: {path}")
             allowed.append(path)
         self._git.stage(allowed)
         return self.git_status()
@@ -865,18 +1056,15 @@ class AppApi:
     @_guarded
     def git_diff(self, path: str, staged: bool = False, untracked: bool = False) -> dict[str, Any]:
         """
-        Show the changes of a file for the user. Level 1 files are never shown.
+        Show the changes of a file for the user, whatever its level.
 
         :param path: the file
         :param staged: true for the staged changes
         :param untracked: true for a file that git does not track yet
         :return: ``path`` and ``text``
-        :raises ValueError: if the file is level 1
         """
-        # a credentials file is not displayed here, so it cannot be copied from a diff by accident
+        # the text goes to the window only; the git tool of the model has its own, filtered by level
         resolve_in_root(self._root, path, must_exist=False)
-        if self._rules.classify_path(path).level == Level.HIDDEN:
-            raise ValueError("level 1 files are never shown")
         return {"path": path, "text": self._git.diff(path, staged, untracked)}
 
     @_guarded
@@ -1275,169 +1463,6 @@ class AppApi:
             self._gateway.client = _NoKeyClient(error)
 
     @_guarded
-    def connectors(self) -> dict[str, Any]:
-        """
-        List the MCP servers of the user and what each offers, by name only: no description and no result.
-
-        The servers are the ones of ``~/.ombria/mcp.json``, started the first time they are needed; this call starts
-        them if they are not running yet.
-
-        :return: ``servers``, as in :meth:`ombria.agent.connectors.Connectors.describe`, and the ``path`` of the file
-        """
-        # no file or no entry means no server; the scripts of a server are also checked against this project
-        servers = shared_connectors()
-        rows = servers.describe(roots=(self._root,)) if servers is not None else []
-        return {"servers": rows, "path": str(connectors_config_path()), "scripts": self._connector_scripts()}
-
-    def _connector_scripts(self) -> list[str]:
-        """
-        List the scripts of the project that could be a connector: Python files the model may see, not too deep.
-
-        :return: their paths, relative to the project, at most 200
-        """
-        # a hidden file is not offered, so the window never shows its name; the noisy folders are skipped
-        found = []
-        for entry in classify_tree(self._rules, self._root, skip=NOISY_NAMES):
-            path = entry.get("path", "")
-            if path.endswith(".py") and not entry.get("is_dir") and entry.get("level", 1) > Level.HIDDEN:
-                found.append(path)
-        return sorted(found)[:200]
-
-    def _script_of_project(self, path: str) -> Path:
-        """
-        Resolve a script the user picked in the window.
-
-        :param path: the script, relative to the project
-        :return: its resolved path
-        :raises ValueError: if it is not a file of the project
-        """
-        # only files inside the project, so the window can never point a server at another place
-        script = resolve_in_root(self._root, path)
-        if not script.is_file():
-            raise ValueError(f"not a file of the project: {path}")
-        return script
-
-    @_guarded
-    def connector_document(self, kind: str) -> dict[str, Any]:
-        """
-        Give a document about connectors: the brief for a model that writes one, or the recipes for common services.
-
-        :param kind: ``brief`` or ``recipes``
-        :return: ``text``, in Markdown
-        """
-        # the same texts as in the documentation
-        return {"text": connector_document(kind)}
-
-    @_guarded
-    def try_connector_action(self, path: str, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """
-        Run one action of a script of the project, with the arguments the user typed; the answer goes to the window
-        only, never to the model. The window asks the user first when the action is not read-only.
-
-        :param path: the script, relative to the project
-        :param action: the name of the action
-        :param arguments: its arguments
-        :return: ``ok`` and ``text``, as in :func:`ombria.agent.connectors.try_connector_action`, or ``error`` when the
-            arguments are not an object
-        """
-        # the same entry that adding would save, so the trial runs what will run
-        if not isinstance(arguments, dict):
-            return {"error": "the arguments are an object"}
-        entry = script_entry(self._script_of_project(path), self._root)
-        return try_connector_action(entry, action, arguments)
-
-    @_guarded
-    def probe_connector(self, path: str) -> dict[str, Any]:
-        """
-        Start a script of the project as an MCP server once, to show the user what it offers before adding it.
-
-        :param path: the script, relative to the project
-        :return: ``status``, ``tools`` (with their descriptions, for the user only), ``warnings``, and the ``command``
-            that would start it
-        """
-        # the same entry that adding would save, so the user sees exactly what will run
-        entry = script_entry(self._script_of_project(path), self._root)
-        result = probe_connector(entry)
-        result["command"] = connector_command(entry)
-        return result
-
-    @_guarded
-    def add_connector(self, path: str, name: str, level: str = "masked") -> dict[str, Any]:
-        """
-        Add a script of the project as an MCP server, offered only in this project, after the user confirmed it.
-
-        The script is protected in ``.ombria.toml`` first, so the model can read it but never change what runs outside
-        the sandbox. The conversation that is open gets the new tools.
-
-        :param path: the script, relative to the project
-        :param name: the name of the server, which starts the names of its tools
-        :param level: ``masked`` or ``clear``: what the model sees of its results
-        :return: the same as :meth:`connectors`
-        :raises ValueError: if the model is answering or the level is not one of those
-        """
-        # not while a turn runs, and only the two levels that offer something
-        if level not in ("masked", "clear"):
-            raise ValueError("the level of a connector added here is masked or clear")
-        with self._lock:
-            if self._busy:
-                raise ValueError("wait for the model to finish before changing the connectors")
-        script = self._script_of_project(path)
-        entry = script_entry(script, self._root)
-        entry["level"] = level
-
-        # protect what it runs from the project, save, then use the new rules and start the servers again
-        protect_connector(entry, self._root)
-        self._apply_rules(load_rules(self._root))
-        save_connector(name, entry)
-        self._restart_connectors()
-        return self.connectors()
-
-    @_guarded
-    def change_connector(self, name: str, enabled: bool | None = None, remove: bool = False) -> dict[str, Any]:
-        """
-        Turn a server of the user on or off, or remove it from the configuration.
-
-        :param name: the name of the server
-        :param enabled: True or False to turn it on or off; None to leave it
-        :param remove: True to remove it
-        :return: the same as :meth:`connectors`
-        :raises ValueError: if the model is answering
-        """
-        # not while a turn runs; the change is written, then the servers start again
-        with self._lock:
-            if self._busy:
-                raise ValueError("wait for the model to finish before changing the connectors")
-        change_connector(name, enabled=enabled if enabled is None else bool(enabled), remove=bool(remove))
-        self._restart_connectors()
-        return self.connectors()
-
-    @_guarded
-    def new_connector(self, name: str) -> dict[str, Any]:
-        """
-        Create a small MCP server in the project from the safe skeleton, protected from the model; it is not added yet.
-
-        :param name: the name of the server; the file is ``scripts/<name>_mcp.py``
-        :return: ``path``, the new file relative to the project, to open in the editor
-        """
-        # the new file is protected, so the rules of the session change too
-        script = new_connector(self._root, name)
-        self._apply_rules(load_rules(self._root))
-        return {"path": script.relative_to(self._root).as_posix()}
-
-    def _restart_connectors(self) -> None:
-        """
-        Stop the servers and start them again from the configuration, and give their tools to the open conversation.
-
-        :return: nothing
-        """
-        # the next session and the open one see the same servers
-        reset_shared_connectors()
-        servers = shared_connectors()
-        with self._lock:
-            if self._gateway is not None and self._gateway.tools is not None:
-                self._gateway.tools.add_connectors(servers)
-
-    @_guarded
     def models(self, refresh: bool = False, provider_id: str | None = None) -> dict[str, Any]:
         """
         List the models of a provider: for OpenRouter those that call tools and have a zero-retention provider, from
@@ -1540,74 +1565,220 @@ class AppApi:
                     self._renew_client()
         return {"settings": asdict(settings), "active": provider.id}
 
+    @_guarded
+    def choose_model(self, model: str, effort: str | None = None) -> dict[str, Any]:
+        """
+        Change only the model and the reasoning effort, from the message box; every other setting stays as it is.
+
+        :param model: the model of the active provider
+        :param effort: the reasoning effort, or None for the model default
+        :return: the same as ``save_settings``
+        """
+        # the same checks and the same saving as the settings sheet
+        return self.save_settings({**asdict(self._settings), "model": model, "effort": effort})
+
     # ------------------------------------------------------------------ files
 
     @_guarded
     def open_file(self, path: str) -> dict[str, Any]:
         """
-        Read a file for the local editor. Level 1 files and binary files are opened read-only.
+        Read a file for the local editor. The level limits the model, not you: only a file that is not text,
+        or is too big for the editor, is read-only, and the window shows a preview of it or offers to open it elsewhere.
 
         :param path: the file, relative to the working folder
-        :return: the path, level, source, ``locked``, ``text``, ``read_only``, ``binary`` and a ``message``
-        :raises ValueError: if the path is not a file or is too big
+        :return: the path, level, source, ``locked``, ``text``, ``read_only``, ``binary``, a ``message``, the ``viewer``
+            (``image``, ``pdf``, ``other`` for a file with no preview, or empty for the editor and the table view) and
+            the ``version`` to give back to ``save_file``
+        :raises ValueError: if the path is not a file
         """
         # find the file and its level
         file = self._file(path)
         classification = self._rules.classify_path(file.relative_to(self._root))
-        if file.stat().st_size > MAX_EDITABLE_BYTES:
-            raise ValueError(f"file too big to edit here: {path}")
-
-        # binary files cannot be shown as text
-        data = file.read_bytes()
+        viewer = preview_kind(file)
         text, message = "", ""
-        try:
-            if b"\0" in data:
-                raise UnicodeDecodeError("utf-8", b"", 0, 1, "binary")
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            message = "Binary file: it cannot be edited as text here."
+
+        # a picture or a PDF has a preview, and a big or binary file cannot be shown as text
+        if viewer:
+            message = "Preview: it cannot be edited as text here."
+        elif file.stat().st_size > MAX_EDITABLE_BYTES:
+            message = "This file is too big to edit here."
+        else:
+            decoded = _as_text(file.read_bytes())
+            text = decoded or ""
+            message = "Binary file: it cannot be edited as text here." if decoded is None else ""
+
+        # a workbook has the table view, whatever its size
+        if message and not viewer and file.suffix.lower() not in WORKBOOK_SUFFIXES:
+            viewer = "other"
 
         # the file is about to be read: analyze it before the other ones
         self._worker.enqueue(file.relative_to(self._root).as_posix(), PRIORITY_VISIBLE)
 
-        # level 1 files are shown to you but never changed here
-        read_only = classification.level == Level.HIDDEN or bool(message)
+        # every text can be changed by hand, whatever its level: nothing typed here is sent
         return {
             "path": file.relative_to(self._root).as_posix(),
             "level": int(classification.level),
             "source": classification.source,
             "locked": classification.source == SOURCE_DEFAULT_GLOB,
             "text": text,
-            "read_only": read_only,
+            "read_only": bool(message),
             "binary": bool(message),
             "message": message,
+            "viewer": viewer,
+            "version": self._version(file),
         }
 
     @_guarded
-    def save_file(self, path: str, text: str) -> dict[str, Any]:
+    def preview(self, path: str, page: int = 0) -> dict[str, Any]:
         """
-        Write the text of a file edited by the user, with the real values.
+        Draw a picture or a page of a PDF for the window. Nothing of it reaches the model, whatever the level.
 
         :param path: the file, relative to the working folder
-        :param text: the new content
-        :return: ``{"ok": true}``
-        :raises ValueError: if the file is level 1, binary or the text is too long
+        :param page: the page of a PDF, counted from 0
+        :return: ``image`` (a ``data:`` URL), ``width``, ``height`` and ``pages``
+        :raises PreviewError: if it cannot be drawn
         """
-        # level 1 and binary files are never rewritten from here
+        # drawn on this computer, from the real file
+        return render_preview(self._file(path), page)
+
+    @_guarded
+    def open_outside(self, path: str, reveal: bool = False) -> dict[str, Any]:
+        """
+        Open a file with its app on this computer, or show it in the Finder.
+
+        Only formats that hold no program are opened by their app. A text goes to the text editor of the system, so a
+        script is shown and not run, and any other file is only shown in the Finder: the model may have written it.
+
+        :param path: the file, or also a folder to show, relative to the working folder
+        :param reveal: true to show it in the Finder
+        :return: ``{"ok": true}`` and ``revealed``, whether the Finder was used
+        :raises ValueError: if the system cannot open it
+        """
+        # a document opens with its app, a text with the text editor, and the rest is only shown
+        target = resolve_in_root(self._root, path)
+        options = ["-R"]
+        if not reveal and target.is_file():
+            if preview_kind(target) or target.suffix.lower() in BINARY_SUFFIXES:
+                options = []
+            elif target.stat().st_size > MAX_TABLE_VIEW_BYTES or b"\0" not in target.read_bytes():
+                options = ["-t"]
+        done = subprocess.run(["/usr/bin/open", *options, str(target)], capture_output=True, check=False)
+        if done.returncode:
+            raise ValueError(f"the system cannot open {path}")
+        return {"ok": True, "revealed": options == ["-R"]}
+
+    @_guarded
+    def table_view(self, path: str, state: str | None = None) -> dict[str, Any]:
+        """
+        Read a table for the local table view: each sheet with its columns, their types and the first rows.
+
+        The values are the real ones, for the window only: nothing of this reaches the model, whatever the level.
+
+        :param path: the csv, tsv, xlsx or xls file, relative to the working folder
+        :param state: the changes not saved yet (the text of a csv or tsv file, what ``edit_table`` returned for a
+            workbook), or None for the file on disk
+        :return: ``{"sheets": [...], "read_only": reason}``. There is one sheet for a text table, with an empty name;
+            each has ``name``, ``columns`` (``name`` and ``type``), ``header`` (whether the first row of the file names
+            the columns), ``rows`` (lists of cells), ``row_count`` and ``shown``. The reason is empty when the table
+            can be changed
+        :raises ValueError: if the file is not a table, is too big or cannot be read as a table
+        """
+        # each sheet with its columns and its first rows; the window learns when the table was cut
+        file = self._table_file(path)
+        try:
+            found = read_sheets(file, state)
+        except TableError as error:
+            raise ValueError(f"cannot show {path} as a table: {error}") from error
+        sheets = []
+        for sheet in found:
+            rows = sheet.rows[:MAX_TABLE_VIEW_ROWS]
+            sheets.append(
+                {
+                    "name": sheet.name,
+                    "columns": [{"name": item.name, "type": item.type} for item in sheet.schema.fields],
+                    "header": sheet.schema.header,
+                    "rows": rows,
+                    "row_count": sheet.schema.row_count,
+                    "shown": len(rows),
+                }
+            )
+
+        # a table with unsaved changes was already found to be writable
+        return {"sheets": sheets, "read_only": "" if state else why_read_only(file)}
+
+    @_guarded
+    def edit_table(self, path: str, state: str, edit: dict[str, Any]) -> dict[str, Any]:
+        """
+        Make one change to a table in the table view, without saving it: cells, rows, columns or their order.
+
+        :param path: the csv, tsv or xlsx file, relative to the working folder
+        :param state: the text of a csv or tsv file, or the changes of a workbook not saved yet (empty at first)
+        :param edit: the change, see ``ombria.formats.edits``
+        :return: the new ``state``, to give back here or to ``save_file``, and its ``view``, as ``table_view``
+        :raises ValueError: if the change cannot be made
+        """
+        # the change is made in memory, on the table with its other unsaved changes
+        file = self._table_file(path)
+        try:
+            changed = apply_edit(file, state, edit)
+        except TableError as error:
+            raise ValueError(str(error)) from error
+
+        # the text is still open in the editor too, with its own limit
+        if len(changed.encode("utf-8")) > MAX_EDITABLE_BYTES:
+            raise ValueError("content too long")
+
+        # show the result in the same answer; the call is guarded, so a failure comes back as an error
+        view = self.table_view(path, changed)
+        return view if "error" in view else {"state": changed, "view": view}
+
+    @_guarded
+    def save_file(self, path: str, text: str, version: str = "") -> dict[str, Any]:
+        """
+        Write the text of a file edited by the user, with the real values, whatever its level.
+
+        The rules of the project (``.ombria.toml``) are checked before they are written, and used from then on: a
+        mistake there would leave the project without its levels. A file that changed since it was opened, by the model or
+        by another program, is not written: the window asks the user first.
+
+        :param path: the file, relative to the working folder
+        :param text: the new content, or for a workbook its changes, as ``edit_table`` returned them
+        :param version: the version ``open_file`` gave, or an empty text to replace whatever is there
+        :return: ``{"ok": true}`` with the new ``version``, or ``{"conflict": true}`` when nothing was written
+        :raises ValueError: if the file is another binary format or the text is too long
+        :raises RulesError: if the file holds the rules of the project and they are not valid
+        """
+        # a binary file is never rewritten from here, except a workbook
         file = self._file(path)
-        if self._rules.classify_path(file.relative_to(self._root)).level == Level.HIDDEN:
-            raise ValueError("level 1 files are read-only")
-        if file.suffix.lower() in BINARY_SUFFIXES:
+        is_workbook = file.suffix.lower() == EDITABLE_WORKBOOK_SUFFIX
+        if file.suffix.lower() in BINARY_SUFFIXES and not is_workbook:
             raise ValueError(f"binary format: cannot edit {file.suffix.lower()} files as text")
         if len(text.encode("utf-8")) > MAX_EDITABLE_BYTES:
             raise ValueError("content too long")
 
-        # write the bytes as they are, with no newline translation
-        file.write_bytes(text.encode("utf-8"))
+        # what someone else wrote meanwhile is not lost silently
+        if version and version != self._version(file):
+            return {"conflict": True}
+
+        # a workbook is built from its changes; a text is written as it is, with no newline translation
+        try:
+            content = workbook_bytes(file, text) if is_workbook else text.encode("utf-8")
+        except TableError as error:
+            raise ValueError(str(error)) from error
+
+        # rules that cannot be read are refused while the old ones are still in the file
+        holds_rules = file == self._root / PROJECT_CONFIG_NAME
+        if holds_rules:
+            with tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / PROJECT_CONFIG_NAME).write_bytes(content)
+                load_rules(Path(folder))
+        file.write_bytes(content)
+        if holds_rules:
+            self._apply_rules(load_rules(self._root))
 
         # the new content is analyzed again, and only its changed paragraphs cost time
         self._worker.enqueue(file.relative_to(self._root).as_posix(), PRIORITY_CHANGED)
-        return {"ok": True}
+        return {"ok": True, "version": self._version(file)}
 
     @_guarded
     def model_view(self, path: str, text: str | None = None) -> dict[str, Any]:
@@ -1734,6 +1905,9 @@ class AppApi:
         if self._chats is not None and self._chat_id is None:
             self._chat_id = self._chats.new_id()
         self._observer.transcript.append({"type": "user", "text": message})
+
+        # the flow window moves with the chat, before the session is ready and the text is masked
+        self._record_flow({"step": "message", "text": message})
 
         # run the whole turn away from the window thread
         threading.Thread(target=self._run_turn, args=(message,), daemon=True).start()
@@ -1990,7 +2164,7 @@ class AppApi:
         # the strictest match wins, so a lone allowed group never looks like more than it is
         if self._read_only:
             return "readonly"
-        if {"code", "file changes", "connector actions"} <= self._auto_allow:
+        if {"code", "file changes"} <= self._auto_allow:
             return "auto"
         return "edits" if "file changes" in self._auto_allow else "ask"
 
@@ -2003,13 +2177,20 @@ class AppApi:
 
         :param since: how many steps the view already has
         :param generation: the generation the view has; another one means the chat changed and it must start again
-        :return: the ``generation``, the new ``steps`` and ``next``, the number to ask from next time
+        :return: the ``generation``, the new ``steps``, ``next``, the number to ask from next time, ``local_model``, true
+            when the model runs on this computer, and ``busy``, true while a turn is running
         """
         # a new chat resets the list, so the view asks again from the start
         with self._lock:
             if generation != self._flow_generation:
                 since = 0
-            return {"generation": self._flow_generation, "steps": self._flow[since:], "next": len(self._flow)}
+            return {
+                "generation": self._flow_generation,
+                "steps": self._flow[max(0, since - self._flow_dropped) :],
+                "next": self._flow_dropped + len(self._flow),
+                "local_model": privacy_kind(self._provider) == "local",
+                "busy": self._busy,
+            }
 
     @_guarded
     def open_flow(self) -> dict[str, Any]:
@@ -2029,7 +2210,7 @@ class AppApi:
             "Ombria - flow",
             str(Path(__file__).parent / "static" / "flow.html"),
             js_api=self,
-            width=1100,
+            width=1380,
             height=800,
             background_color="#0f1115",
         )
@@ -2047,7 +2228,9 @@ class AppApi:
         # the list is capped, so a long chat does not grow without end
         with self._lock:
             self._flow.append({"at": time.time(), **step})
-            del self._flow[:-MAX_FLOW_STEPS]
+            extra = max(0, len(self._flow) - MAX_FLOW_STEPS)
+            del self._flow[:extra]
+            self._flow_dropped += extra
 
     @_guarded
     def undo_change(self, change_id: int) -> dict[str, Any]:
@@ -2225,6 +2408,81 @@ class AppApi:
         return {}
 
     @_guarded
+    def run_file(
+        self, path: str, term_id: str, debug: bool = False, breakpoints: dict[str, list[int]] | None = None
+    ) -> dict[str, Any]:
+        """
+        Run or debug a file in one of the user's terminals. This is the Run menu: only the user starts it, it runs
+        outside the sandbox, and its output is never sent to the model.
+
+        :param path: the file, relative to the working folder
+        :param term_id: a terminal that is already open
+        :param debug: true to run a Python file under ``pdb``
+        :param breakpoints: the lines to stop at, by file relative to the working folder
+        :return: ``command``, the line typed into the terminal
+        :raises ValueError: if the file cannot be run, or the terminal already runs a program
+        """
+        # the line would go to the running program, not to the shell
+        terminal = self._terminal(term_id)
+        if terminal.busy:
+            raise ValueError("A program is still running in the Run terminal. Stop it first.")
+
+        # breakpoints of files that are gone are dropped
+        stops = {
+            resolve_in_root(self._root, name): [int(line) for line in lines]
+            for name, lines in (breakpoints or {}).items()
+            if (self._root / name).is_file()
+        }
+        command = run_command(self._root, self._file(path), debug, stops)
+
+        # Ctrl+U first, so keys already typed at the prompt are not glued to the command
+        terminal.write(f"\x15{command}\r")
+        return {"command": command}
+
+    @_guarded
+    def debug_step(self, step: str, term_id: str) -> dict[str, Any]:
+        """
+        Send a step of the debugger to the terminal that runs it.
+
+        :param step: ``continue``, ``over``, ``into``, ``out`` or ``pause``
+        :param term_id: the terminal
+        :return: ``ok``
+        :raises ValueError: if the step is unknown or no program runs in the terminal
+        """
+        # typed into a shell, a letter of pdb would run as a command
+        terminal = self._terminal(term_id)
+        if step not in DEBUG_COMMANDS:
+            raise ValueError(f"unknown step: {step}")
+        if not terminal.busy:
+            raise ValueError("The debugger is not running.")
+        terminal.write(DEBUG_COMMANDS[step])
+        return {"ok": True}
+
+    @_guarded
+    def stop_run(self, term_id: str, debug: bool = False) -> dict[str, Any]:
+        """
+        Stop the program of a terminal, keeping the shell, and wait a moment for it to end.
+
+        :param term_id: the terminal
+        :param debug: true when it runs under ``pdb``, which must also be told to quit
+        :return: ``ok``
+        """
+        # Ctrl+C interrupts the program; under pdb it only returns to the prompt, where ``q`` leaves
+        terminal = self._terminal(term_id)
+        if terminal.busy:
+            terminal.write("\x03")
+            if debug:
+                time.sleep(STOP_PAUSE_SECONDS)
+                if terminal.busy:
+                    terminal.write("q\r")
+
+        # a program may ignore the interruption: the wait has an end
+        deadline = time.monotonic() + STOP_WAIT_SECONDS
+        while terminal.busy and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return {"ok": True}
+
+    @_guarded
     def term_close(self, term_id: str) -> dict[str, Any]:
         """
         Close a terminal: its shell is hung up and the terminal forgotten. Closing a terminal that is gone does nothing.
@@ -2330,14 +2588,14 @@ class AppApi:
         return {"preferences": load_preferences(self._options["preferences_path"])}
 
     @_guarded
-    def set_preference(self, name: str, value: bool) -> dict[str, Any]:
+    def set_preference(self, name: str, value: bool | int | str) -> dict[str, Any]:
         """
         Save one small choice of the window.
 
         :param name: the choice, for example ``show_walkthrough``
-        :param value: true or false
+        :param value: the new value
         :return: ``preferences``, every choice after the change
-        :raises ValueError: if the name is unknown or the value is not a boolean
+        :raises ValueError: if the name is unknown or the value is not allowed
         """
         # the file keeps the other choices as they are
         return {"preferences": save_preference(name, value, self._options["preferences_path"])}
@@ -2430,6 +2688,7 @@ class AppApi:
         # the flow view starts again with the next chat
         with self._lock:
             self._flow = []
+            self._flow_dropped = 0
             self._flow_generation += 1
 
         # forget the old session: its mapping holds real values and goes away with it
@@ -2488,6 +2747,36 @@ class AppApi:
             raise ValueError(f"not a file: {path}")
         return file
 
+    @staticmethod
+    def _version(file: Path) -> str:
+        """
+        Describe the content of a file, to know later whether someone else changed it.
+
+        :param file: the file
+        :return: a digest of the content, or the time and the size of a file too big to be read for this
+        """
+        # the content says more than the time: a file written again with the same text did not change
+        status = file.stat()
+        if status.st_size > MAX_EDITABLE_BYTES:
+            return f"{status.st_mtime_ns}-{status.st_size}"
+        return hashlib.sha256(file.read_bytes()).hexdigest()
+
+    def _table_file(self, path: str) -> Path:
+        """
+        Resolve a table of the working folder that the table view can show.
+
+        :param path: the file, relative to the working folder
+        :return: the resolved path
+        :raises ValueError: if it is not a table, or is too big
+        """
+        # only the formats the readers know, and not so big that the window would wait for long
+        file = self._file(path)
+        if file.suffix.lower() not in TABLE_SUFFIXES:
+            raise ValueError(f"not a table: {path}")
+        if file.stat().st_size > MAX_TABLE_VIEW_BYTES:
+            raise ValueError(f"table too big to show here: {path}")
+        return file
+
     def _apply_rules(self, rules: Rules) -> None:
         """
         Use new rules in the preview and in the running conversation.
@@ -2503,6 +2792,8 @@ class AppApi:
             self._rules_version += 1
             if self._gateway is not None:
                 self._gateway.tools.rules = rules
+                # a tool whose script is now at level 1 must leave the list at once, name and description included
+                self._gateway.tools.offer_user_tools()
 
         # the level of a file decides what is analyzed, so every file is looked at again
         if self._background:
@@ -2681,9 +2972,7 @@ class AppApi:
             self._show_local,
             self._analyzer_ready(),
             self._base_dir,
-            lambda root, rules, confirm, show: ObservedToolBox(
-                root, rules, confirm, show, self._observer, self._checkpoints
-            ),
+            self._build_tools,
             self._cache,
             provider=self._provider,
         )
@@ -2691,9 +2980,24 @@ class AppApi:
         # the model settings chosen in the window
         self._settings.apply(gateway)
         gateway.ask_continue = self._ask_continue
+        gateway.ask_unmasked = lambda warning: self._confirm("unmasked", "names", warning)
         gateway.on_compact = self._compacted
         gateway.on_flow = self._record_flow
         return gateway
+
+    def _build_tools(self, root: Path, rules: Rules, confirm: Any, show_local: Any) -> ObservedToolBox:
+        """
+        Create the tools of a conversation of the window.
+
+        :param root: the working folder
+        :param rules: the rules in force
+        :param confirm: asks the user before an action
+        :param show_local: where the full output of a command goes for the user
+        :return: the tools, which show in the window the pictures that the code makes
+        """
+        tools = ObservedToolBox(root, rules, confirm, show_local, self._observer, self._checkpoints)
+        tools.show_images = self._show_images
+        return tools
 
     def _ask_continue(self, rounds: int) -> bool:
         """
@@ -2731,21 +3035,25 @@ class AppApi:
         """
         Ask the user, through the window, to allow a change or a command. The agent thread waits for the answer.
 
-        :param action: ``create``, ``overwrite``, ``edit``, ``move``, ``copy``, ``run``, ``connector`` or ``git``
+        :param action: ``create``, ``overwrite``, ``edit``, ``move``, ``copy``, ``run``, ``output``, ``tool``,
+            ``git``, ``continue`` or ``unmasked``
         :param path: the file, or the tool that runs the code
         :param preview: a diff or the code, in clear text, for the user only
         :return: True only if the user allows before the timeout
         """
-        # read-only mode refuses at once everything that changes files or runs code
+        # read-only mode refuses at once everything that changes files or runs code; the output of code and a send
+        # without the detectors are in no group, so no mode allows them
         group = AUTO_GROUPS.get(action, action)
         if self._read_only and action in AUTO_GROUPS:
             self._observer.annotate("read-only mode")
             log.info("denied by read-only mode: %s", group)
+            self._record_flow({"step": "asked", "group": group, "outcome": "read-only"})
             return False
 
         # a kind of action the user allowed for the session needs no question; the sandbox limits stay in force
-        if group in self._auto_allow:
+        if group in self._auto_allow or (group == TOOL_GROUP and is_allowed(self._root, path)):
             log.info("allowed without asking: %s", group)
+            self._record_flow({"step": "asked", "group": group, "outcome": "automatic"})
             return True
 
         # register the question and show it
@@ -2754,7 +3062,11 @@ class AppApi:
         with self._lock:
             self._pending[confirm_id] = pending
         self._observer.annotate("waiting for you")
-        self._observer.emit({"type": "confirm", "id": confirm_id, "action": action, "path": path, "preview": preview})
+        self._record_flow({"step": "asked", "group": group, "outcome": "waiting"})
+        event = {"type": "confirm", "id": confirm_id, "action": action, "path": path, "preview": preview}
+        if group == TOOL_GROUP:
+            event["can_remember"] = not path.endswith(NOT_REMEMBERED)
+        self._observer.emit(event)
 
         # no answer in time means no
         started = time.monotonic()
@@ -2764,9 +3076,15 @@ class AppApi:
             self._pending.pop(confirm_id, None)
         outcome = ("allowed" if pending.allow else "denied") if answered else "no answer, denied"
         if answered and pending.allow and pending.remember:
-            self._auto_allow.add(group)
-            outcome += f", and all {group} for this session"
+            if group == TOOL_GROUP:
+                allow_command(self._root, path)
+                outcome += ", and this command from now on"
+            else:
+                self._auto_allow.add(group)
+                outcome += f", and all {group} for this session"
         log.info("user answer after %.1f s: %s", time.monotonic() - started, outcome)
+        allowed = answered and pending.allow
+        self._record_flow({"step": "asked", "group": group, "outcome": "allowed" if allowed else "denied"})
         return answered and pending.allow
 
     def _show_local(self, title: str, text: str) -> None:
@@ -2780,6 +3098,20 @@ class AppApi:
         # a local event: it never enters the conversation
         self._observer.emit({"type": "local", "title": title, "text": text})
         self._record_flow({"step": "local", "title": title, "clear": text})
+
+    def _show_images(self, images: list[tuple[str, bytes]]) -> None:
+        """
+        Show the pictures a command made to the user only.
+
+        :param images: ``(name, content)`` of each picture, PNG or SVG
+        :return: nothing
+        """
+        # data URLs: nothing is written to disk, and a picture in an <img> cannot run the script an SVG may hold
+        found = []
+        for name, content in images:
+            kind = "image/svg+xml" if name.lower().endswith(".svg") else "image/png"
+            found.append({"name": name, "src": f"data:{kind};base64,{base64.b64encode(content).decode('ascii')}"})
+        self._observer.emit({"type": "images", "images": found})
 
     def _run_turn(self, message: str) -> None:
         """
@@ -2809,10 +3141,12 @@ class AppApi:
                 answer = "The model sent an empty answer. Ask again, or choose another model in the settings."
             self._observer.emit({"type": "assistant", "text": answer, "meta": self._gateway.last_stats})
         except TurnCancelled:
+            self._record_flow({"step": "ended", "outcome": "stopped"})
             self._observer.emit({"type": "stopped"})
         except Exception as error:  # noqa: BLE001 - any failure must reach the window as a message
             log.warning("turn failed: %s\n%s", type(error).__name__, "".join(traceback.format_tb(error.__traceback__)))
             provider = self._gateway.provider if self._gateway is not None else self._provider
+            self._record_flow({"step": "ended", "outcome": "failed"})
             self._observer.emit({"type": "error", "text": describe_error(error, provider)})
         finally:
             self._save_chat()

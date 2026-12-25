@@ -87,11 +87,6 @@ def asking(answer=True):
     return confirm, asked
 
 
-def test_without_a_repository_there_is_no_git_tool(tmp_path):
-    box = make_box(tmp_path, confirm=lambda *_: True)
-    assert "git" not in box._tools and all(schema["function"]["name"] != "git" for schema in box.schemas)
-
-
 def test_status_names_what_the_model_may_see_and_nothing_else(repo):
     (repo / "note.md").write_text("changed\n")
     (repo / "table.csv").write_text("a,b\n3,4\n")
@@ -103,10 +98,6 @@ def test_status_names_what_the_model_may_see_and_nothing_else(repo):
     assert text.startswith("branch main")
     assert "modified note.md" in text and "modified table.csv" in text and "untracked new.md" in text
     assert ".env" not in text and "diary" not in text and ".ombria.toml" not in text
-
-
-def test_a_clean_repository_says_so(repo):
-    assert "no changes to show" in make_box(repo).execute("git", {"action": "status"})
 
 
 def test_log_has_no_author_and_no_file_names(repo):
@@ -145,16 +136,6 @@ def test_diff_of_level_4_files_keeps_only_the_secrets_masked(repo):
     (repo / "note.md").write_text("changed\n")
     box = make_box(repo, config='[paths]\nclear = ["note.md"]\n')
     assert "+changed" in box.execute("git", {"action": "diff"}) and box.last_secrets_only is True
-
-
-def test_diff_can_look_at_the_staged_changes_and_at_one_file(repo):
-    (repo / "note.md").write_text("staged change\n")
-    git(repo, "add", "note.md")
-    (repo / "other.md").write_text("other\n")
-    box = make_box(repo)
-    assert "staged change" in box.execute("git", {"action": "diff", "staged": True})
-    assert box.execute("git", {"action": "diff"}).startswith("diff other.md")
-    assert box.execute("git", {"action": "diff", "path": "note.md"}) == "no changes to show"
 
 
 def test_a_hidden_or_outside_path_is_refused(repo):

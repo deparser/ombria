@@ -1,0 +1,18 @@
+{
+  "texts": 200,
+  "r_score": 0.2771,
+  "mandatory_masked": 0.3877,
+  "r_score_by_category": {
+    "academic": 0.2092,
+    "code": 0.3192,
+    "emails": 0.3494,
+    "files": 0.3587,
+    "financial": 0.1616,
+    "government": 0.1818,
+    "legal": 0.1548,
+    "logs": 0.3518,
+    "medical": 0.2038,
+    "operations": 0.1916,
+    "terminal": 0.4842
+  }
+}

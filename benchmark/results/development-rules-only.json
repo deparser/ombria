@@ -1,0 +1,25 @@
+{
+  "texts": 19,
+  "values": 88,
+  "fully_masked": 47,
+  "partly_masked": 0,
+  "leaked_characters": 0.3297,
+  "leaked_characters_95": [
+    0.2301,
+    0.4502
+  ],
+  "leaked_characters_every_label": 0.3297,
+  "masked_in_excess": 0,
+  "masked_in_excess_per_1000_words": 0.0,
+  "fully_masked_by_type": {
+    "ADDRESS": "6/6",
+    "DATE": "3/3",
+    "EMAIL": "7/7",
+    "ID": "14/14",
+    "LOCATION": "3/10",
+    "ORG": "4/7",
+    "PERSON": "0/30",
+    "PHONE": "8/8",
+    "PLATE": "2/3"
+  }
+}

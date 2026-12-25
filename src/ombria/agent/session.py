@@ -8,7 +8,6 @@ from typing import Any
 
 from presidio_analyzer import AnalyzerEngine
 
-from ombria.agent.connectors import Connectors, shared_connectors
 from ombria.agent.gateway import Gateway
 from ombria.agent.providers import DEFAULT_PROVIDER, Provider
 from ombria.agent.tools import Confirm, ShowLocal, ToolBox
@@ -39,7 +38,6 @@ def assemble_gateway(
     base_dir: Path | None = DEFAULT_BASE_DIR,
     tools_factory: Callable[[Path, Rules, Confirm, ShowLocal], ToolBox] = ToolBox,
     cache: FindingsCache | None = None,
-    connectors: Connectors | None = None,
     provider: Provider = DEFAULT_PROVIDER,
 ) -> Gateway:
     """
@@ -56,7 +54,6 @@ def assemble_gateway(
     :param base_dir: where the session mapping is saved, or None to keep it in memory
     :param tools_factory: creates the tools from ``(workdir, rules, confirm, show_local)``
     :param cache: where the masker remembers the findings of the analyzer, shared with the window, or None
-    :param connectors: the MCP servers to offer, or None for the ones in ``~/.ombria/mcp.json``
     :param provider: the service the client talks to
     :return: the gateway
     """
@@ -72,9 +69,7 @@ def assemble_gateway(
 
     # connect the masker, the tools and the client
     tools = tools_factory(workdir, rules, confirm, show_local)
-    servers = connectors if connectors is not None else shared_connectors()
-    if servers is not None:
-        tools.add_connectors(servers)
+    tools.offer_user_tools()
     return Gateway(masker, client, model, effort=effort, provider=provider, tools=tools)
 
 

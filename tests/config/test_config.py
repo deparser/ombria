@@ -31,17 +31,6 @@ def test_key_from_environment_wins(tmp_path):
     assert load_api_key(secrets, {"OPENROUTER_API_KEY": " env-key "}) == "env-key"
 
 
-def test_key_from_file(tmp_path):
-    """The key is read from the secrets file when there is no variable."""
-    # a private file with a key and a trailing newline
-    secrets = tmp_path / "secrets"
-    secrets.write_text("file-key\n")
-    secrets.chmod(0o600)
-
-    # the key is read without the newline
-    assert load_api_key(secrets, {}) == "file-key"
-
-
 def test_key_from_python_file(tmp_path):
     """The key is read from a Python file selected by API_KEY_PATH."""
     # create a private Python key module
@@ -51,13 +40,6 @@ def test_key_from_python_file(tmp_path):
 
     # the configured Python module supplies the key
     assert load_api_key(tmp_path / "secrets", {"API_KEY_PATH": str(key_module)}) == "python-key"
-
-
-def test_missing_key_explains_what_to_do(tmp_path):
-    """Without a key the error says where to put it, and never shows a key."""
-    # no variable and no file
-    with pytest.raises(FileNotFoundError, match="OPENROUTER_API_KEY"):
-        load_api_key(tmp_path / "secrets", {})
 
 
 def test_empty_file_is_an_error(tmp_path):

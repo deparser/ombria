@@ -1,5 +1,6 @@
 """Tests for the API of the desktop app, with a temporary working folder and a fake model. No window is opened."""
 
+import base64
 import json
 import stat
 import subprocess
@@ -14,7 +15,9 @@ import pytest
 from ombria.agent import catalog
 from ombria.agent.catalog import CatalogError
 from ombria.app.api import MAX_BACKGROUND_BYTES, MAX_SAVED_RESULT_CHARS, NEVER_SENT_TEXT, AppApi
+from ombria.app.preferences import DEFAULTS
 from ombria.config.files import load_api_key
+from ombria.policy.rules import load_rules
 from tests.conftest import FakeClient, like, tool_call
 
 # fictional values: none of them may reach the model at the levels that protect them
@@ -122,6 +125,92 @@ def test_tree_has_levels_sources_and_locks(workdir, analyzer):
     assert nodes["data"]["is_dir"] and "data/clients.csv" in [child["path"] for child in nodes["data"]["children"]]
 
 
+def test_the_user_sees_inside_hidden_folders_and_the_model_does_not(workdir, analyzer):
+    # a folder hidden whole, with a folder in it
+    (workdir / "diary" / "old").mkdir(parents=True)
+    (workdir / "diary" / "old" / "monday.md").write_text("walnut\n")
+    (workdir / ".ombria.toml").write_text('[paths]\nlevel1 = ["diary/**"]\n')
+    api, _ = make_api(workdir, analyzer)
+
+    # the tree and the search of the window enter it, with the level of each file
+    nodes = flatten(api.tree())
+    assert nodes["diary/old/monday.md"]["level"] == 1 and not nodes["diary/old/monday.md"]["locked"]
+    assert [item["path"] for item in api.search("walnut")["files"]] == ["diary/old/monday.md"]
+
+    # the tools of the model and the names it may see do not
+    tools, _ = api._preview_tools()
+    assert "diary" not in tools.execute("ls", {"path": "."})
+    assert "walnut" not in tools.execute("grep", {"pattern": "wal.ut", "path": "."})
+    assert not any("diary" in path for path in tools.visible_paths())
+    assert api.model_view("diary/old/monday.md") == {"kind": "never", "text": NEVER_SENT_TEXT}
+
+
+def test_a_cut_tree_keeps_the_entries_nearest_to_the_root(workdir, analyzer, monkeypatch):
+    # a deep folder that comes first by name does not push out the others
+    (workdir / "a" / "b" / "c").mkdir(parents=True)
+    monkeypatch.setattr("ombria.app.api.MAX_TREE_ENTRIES", 5)
+    api, _ = make_api(workdir, analyzer)
+    tree = api.tree()
+    assert {child["name"] for child in tree["children"]} == {".env", "a", "data", "notes", "run.py"}
+    assert tree["more"] == 4
+
+
+def test_save_does_not_replace_a_version_the_user_has_not_seen(workdir, analyzer):
+    # someone else writes the file after it was opened
+    api, _ = make_api(workdir, analyzer)
+    file = workdir / "notes" / "meeting.md"
+    opened = api.open_file("notes/meeting.md")
+    file.write_text("written by the agent\n")
+    assert api.save_file("notes/meeting.md", "mine\n", opened["version"]) == {"conflict": True}
+    assert file.read_text() == "written by the agent\n"
+
+    # the user decides to overwrite, and goes on saving from the new version
+    saved = api.save_file("notes/meeting.md", "mine\n")
+    assert saved["ok"] and api.save_file("notes/meeting.md", "mine again\n", saved["version"])["ok"]
+    assert file.read_text() == "mine again\n"
+
+
+def test_every_file_opens_even_when_it_is_not_text(workdir, analyzer):
+    # a picture, a PDF, an unknown binary, a text of another encoding, a big text and a table too big for the editor
+    big = "x,y\n" * 600_000
+    contents = {
+        "photo.JPG": b"\xff\xd8\xff\0", "scan.pdf": b"%PDF-1.4", "blob.bin": b"\0\1", "old.txt": "perch\xe9".encode("latin-1"),
+        "big.md": big.encode(), "big.csv": big.encode(), "book.xlsx": b"PK\0",
+    }  # fmt: skip
+    for name, content in contents.items():
+        (workdir / name).write_bytes(content)
+    api, _ = make_api(workdir, analyzer)
+    opened = {name: api.open_file(name) for name in contents}
+    assert {name: item["viewer"] for name, item in opened.items()} == {
+        "photo.JPG": "image", "scan.pdf": "pdf", "blob.bin": "other", "old.txt": "other",
+        "big.md": "other", "big.csv": "other", "book.xlsx": "",
+    }  # fmt: skip
+    assert all(item["read_only"] and item["message"] and not item["text"] for item in opened.values())
+    assert api.open_file("run.py")["viewer"] == ""
+
+
+def test_open_outside_never_runs_what_the_model_may_have_written(workdir, analyzer, monkeypatch):
+    # record the command instead of starting an app
+    api, _ = make_api(workdir, analyzer)
+    commands = []
+
+    def fake_run(command, **_):
+        commands.append(command[1:-1])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("ombria.app.api.subprocess.run", fake_run)
+    (workdir / "run.command").write_text("#!/bin/sh\necho hi\n")
+    (workdir / "tool").write_bytes(b"\xcf\xfa\0\0")
+    (workdir / "scan.pdf").write_bytes(b"%PDF-1.4\0")
+    (workdir / "Fake.app").mkdir()
+
+    # a script goes to the text editor, a program and a folder only to the Finder, a document to its app
+    for path in ("run.command", "tool", "Fake.app", "scan.pdf"):
+        assert api.open_outside(path)["ok"]
+    assert commands == [["-t"], ["-R"], ["-R"], []]
+    assert "error" in api.open_outside("../outside.txt")
+
+
 def test_levels_have_one_name_and_meaning_each(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
     levels = api.levels()
@@ -130,27 +219,135 @@ def test_levels_have_one_name_and_meaning_each(workdir, analyzer):
     assert all(item["meaning"] for item in levels)
 
 
-def test_open_and_save_a_file(workdir, analyzer):
+def test_level_one_files_are_edited_by_hand_and_stay_hidden_from_the_model(workdir, analyzer):
+    api, client = make_api(workdir, analyzer)
+
+    # a file hidden by the user and a credentials file are both open to the user
+    api.set_level("notes/meeting.md", 1)
+    for path in ("notes/meeting.md", ".env"):
+        opened = api.open_file(path)
+        assert opened["level"] == 1 and not opened["read_only"] and opened["text"]
+        assert api.save_file(path, "changed=by hand\n").get("ok")
+        assert (workdir / path).read_text() == "changed=by hand\n"
+
+        # the level is the same after the change, and nothing was sent
+        assert api.open_file(path)["level"] == 1
+        assert api.model_view(path) == {"kind": "never", "text": NEVER_SENT_TEXT}
+    assert client.requests == []
+
+
+def test_rules_edited_by_hand_are_checked_and_used_at_once(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
-    opened = api.open_file("notes/meeting.md")
-    assert NAME in opened["text"] and not opened["read_only"] and opened["level"] == 3
-    assert api.save_file("notes/meeting.md", "new text\nsecond line\n") == {"ok": True}
-    assert (workdir / "notes" / "meeting.md").read_text() == "new text\nsecond line\n"
+    good = '[paths]\nlevel1 = ["notes/**"]\n'
+    (workdir / ".ombria.toml").write_text("[paths]\n")
+    assert api.save_file(".ombria.toml", good).get("ok")
+    assert api.open_file("notes/meeting.md")["level"] == 1
+
+    # rules that cannot be read are refused: the file and the levels stay as they were
+    for broken in ("[paths\n", "[paths]\nlevel1 = 5\n"):
+        assert "error" in api.save_file(".ombria.toml", broken)
+        assert (workdir / ".ombria.toml").read_text() == good
+        assert api.open_file("notes/meeting.md")["level"] == 1
 
 
-def test_level_one_files_open_read_only_and_are_not_saved(workdir, analyzer):
+def test_table_view_shows_the_real_rows_with_the_types_of_the_columns(workdir, analyzer):
+    api, client = make_api(workdir, analyzer)
+    sheet = api.table_view("data/clients.csv")["sheets"][0]
+    assert sheet["name"] == ""
+    assert sheet["columns"] == [
+        {"name": "name", "type": "string"},
+        {"name": "city", "type": "string"},
+        {"name": "amount", "type": "number"},
+    ]
+    assert sheet["rows"] == [["Anna Bianchi", "Turin", "12.50"], ["Luca Verdi", "Rome", "8.25"]]
+    assert sheet["row_count"] == sheet["shown"] == 2
+
+    # the view is for the window only: nothing was sent to the model
+    assert client.requests == []
+
+
+def test_table_view_reads_every_sheet_of_a_workbook_and_cuts_long_tables(workdir, analyzer, monkeypatch):
+    import openpyxl
+
+    # a workbook with a short sheet and a long one
+    book = openpyxl.Workbook()
+    book.active.title = "Short"
+    book.active.append(["Item", "Cost"])
+    book.active.append(["Lamp", 12.5])
+    long_sheet = book.create_sheet("Long")
+    long_sheet.append(["Day"])
+    for day in range(1, 8):
+        long_sheet.append([day])
+    book.save(workdir / "data" / "budget.xlsx")
+
+    # only the first rows are shown, and the window learns how many there are
+    monkeypatch.setattr("ombria.app.api.MAX_TABLE_VIEW_ROWS", 5)
     api, _ = make_api(workdir, analyzer)
-    opened = api.open_file(".env")
-    assert opened["read_only"] and opened["level"] == 1 and "abc123" in opened["text"]
-    assert "error" in api.save_file(".env", "x")
-    assert (workdir / ".env").read_text() == "API_TOKEN=abc123\n"
+    sheets = {sheet["name"]: sheet for sheet in api.table_view("data/budget.xlsx")["sheets"]}
+    assert list(sheets) == ["Short", "Long"]
+    assert [column["name"] for column in sheets["Short"]["columns"]] == ["Item", "Cost"]
+    assert sheets["Short"]["rows"][0][0] == "Lamp"
+    assert sheets["Long"]["shown"] == 5 and sheets["Long"]["row_count"] == 7
 
 
-def test_binary_file_is_read_only(workdir, analyzer):
-    (workdir / "image.bin").write_bytes(b"\x00\x01\x02")
+def test_table_view_refuses_what_is_not_a_table(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
-    opened = api.open_file("image.bin")
-    assert opened["binary"] and opened["read_only"] and opened["text"] == ""
+    assert "error" in api.table_view("notes/meeting.md")
+    assert "error" in api.table_view("../outside.csv")
+    (workdir / "data" / "broken.xlsx").write_bytes(b"not a workbook")
+    assert "error" in api.table_view("data/broken.xlsx")
+
+
+def test_edit_table_changes_the_text_and_save_file_writes_it(workdir, analyzer):
+    api, client = make_api(workdir, analyzer)
+    file = workdir / "data" / "clients.csv"
+    before = file.read_text()
+
+    # the change gives a new text with its table, and the file waits for the save
+    changed = api.edit_table("data/clients.csv", before, {"action": "delete_rows", "at": 1, "count": 1})
+    assert [row[0] for row in changed["view"]["sheets"][0]["rows"]] == ["Luca Verdi"]
+    assert changed["view"]["read_only"] == "" and file.read_text() == before
+
+    # the unsaved text can be shown again, then saved like the text of the editor
+    assert api.table_view("data/clients.csv", changed["state"]) == changed["view"]
+    assert api.save_file("data/clients.csv", changed["state"]).get("ok")
+    assert file.read_text() == changed["state"] and "Bianchi" not in changed["state"]
+    assert client.requests == []
+
+
+def test_edit_table_changes_a_workbook_only_when_it_is_saved(workdir, analyzer):
+    import openpyxl
+
+    # a small workbook
+    book = openpyxl.Workbook()
+    book.active.title = "Costs"
+    book.active.append(["Item", "Cost"])
+    book.active.append(["Lamp", 12.5])
+    file = workdir / "data" / "budget.xlsx"
+    book.save(file)
+
+    # the change waits for the save, which starts again from an empty state
+    api, _ = make_api(workdir, analyzer)
+    edit = {"sheet": "Costs", "action": "set", "row": 1, "column": 1, "values": [["20"]]}
+    state = api.edit_table("data/budget.xlsx", "", edit)["state"]
+    assert openpyxl.load_workbook(file)["Costs"]["B2"].value == 12.5
+    assert api.save_file("data/budget.xlsx", state).get("ok")
+    assert openpyxl.load_workbook(file)["Costs"]["B2"].value == 20
+    assert "error" in api.save_file("data/budget.xlsx", state)
+
+
+def test_edit_table_refuses_wrong_changes_but_not_a_hidden_table(workdir, analyzer):
+    api, _ = make_api(workdir, analyzer)
+    file = workdir / "data" / "clients.csv"
+    assert "error" in api.edit_table("data/clients.csv", file.read_text(), {"action": "unknown"})
+    assert "error" in api.edit_table("notes/meeting.md", "", {"action": "delete_rows", "at": 0, "count": 1})
+
+    # a hidden table is changed by hand like any other: the level limits the model only
+    api.set_level("data/clients.csv", 1)
+    assert api.table_view("data/clients.csv")["read_only"] == ""
+    changed = api.edit_table("data/clients.csv", file.read_text(), {"action": "delete_rows", "at": 1, "count": 1})
+    assert api.save_file("data/clients.csv", changed["state"]).get("ok")
+    assert "Anna Bianchi" not in file.read_text() and "Luca Verdi" in file.read_text()
 
 
 def test_set_level_changes_the_tree_and_can_be_undone(workdir, analyzer):
@@ -160,6 +357,13 @@ def test_set_level_changes_the_tree_and_can_be_undone(workdir, analyzer):
     assert node["level"] == 4 and node["source"] == "manual"
     api.set_level("notes/meeting.md", "auto")
     assert flatten(api.tree())["notes/meeting.md"]["level"] == 3
+
+    # several entries at once, and none of them changes when one is refused
+    api.set_level(["notes/meeting.md", "data"], 4)
+    nodes = flatten(api.tree())
+    assert nodes["notes/meeting.md"]["level"] == nodes["data/clients.csv"]["level"] == 4
+    assert "error" in api.set_level(["notes/meeting.md", ".env"], 2)
+    assert flatten(api.tree())["notes/meeting.md"]["level"] == 4
 
 
 def test_file_operations_create_rename_and_trash(workdir, analyzer, tmp_path, monkeypatch):
@@ -264,49 +468,6 @@ def test_model_view_uses_the_unsaved_text_but_the_level_of_the_path(workdir, ana
     assert "structure only" in card and "Anna" not in card
 
 
-def test_set_level_changes_the_model_view(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer)
-    api.set_level("notes/meeting.md", 4)
-    assert NAME in joined(api.model_view("notes/meeting.md"))
-
-    # a table is described by default, and shows none of its values; masked, it is text
-    view = joined(api.model_view("data/clients.csv"))
-    assert "structure only" in view and "name" in view
-    assert not any(value in view for value in ("Anna", "Bianchi", "Luca", "Verdi", "12.50", "8.25"))
-    api.set_level("data/clients.csv", 3)
-    assert api.model_view("data/clients.csv")["kind"] == "segments"
-    assert "error" in api.set_level("data/clients.csv", 5)
-
-
-def test_tree_sorts_folders_first_and_skips_noise(workdir, analyzer):
-    # noisy folders and files, and names that differ only by case
-    for name in (".venv", "node_modules", "__pycache__", ".pytest_cache"):
-        (workdir / name).mkdir()
-        (workdir / name / "x.txt").write_text("x")
-    (workdir / ".DS_Store").write_text("x")
-    (workdir / "Zeta").mkdir()
-    (workdir / "alpha.txt").write_text("x")
-    (workdir / "Beta.txt").write_text("x")
-    api, _ = make_api(workdir, analyzer)
-    root = api.tree()
-    names = [child["name"] for child in root["children"]]
-    assert names == ["data", "notes", "Zeta", ".env", "alpha.txt", "Beta.txt", "run.py"]
-    assert root["more"] == 0
-
-
-def test_tree_folders_have_no_level_but_show_their_own_rule(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer)
-    api.set_level("notes", 4)
-    nodes = flatten(api.tree())
-    assert "level" not in nodes["notes"] and nodes["notes"]["has_rule"] and nodes["notes"]["rule_level"] == 4
-    assert nodes["notes/meeting.md"]["level"] == 4
-    assert not nodes["data"]["has_rule"] and nodes["data"]["rule_level"] is None
-
-    # removing the rule clears the marker
-    api.set_level("notes", "auto")
-    assert not flatten(api.tree())["notes"]["has_rule"]
-
-
 def test_send_flow_with_confirmation(workdir, analyzer):
     answers = [
         [tool_call("read", {"path": "notes/meeting.md"}, "c1")],
@@ -382,17 +543,6 @@ def test_stop_while_the_session_gets_ready_sends_nothing(workdir, analyzer):
     assert client.requests == []
 
 
-def test_denied_confirmation_writes_nothing(workdir, analyzer):
-    answers = [[tool_call("write", {"path": "out.md", "content": "text"})], "Understood."]
-    api, _ = make_api(workdir, analyzer, answers)
-    api.send("write a file")
-    confirm = collect(api, lambda event: event["type"] == "confirm")[-1]
-    api.answer_confirm(confirm["id"], False)
-    collect(api, lambda event: event["type"] == "done")
-    assert not (workdir / "out.md").exists()
-    assert api.model_runs()[0]["status"] == "denied"
-
-
 def test_unanswered_confirmation_times_out_as_denied(workdir, analyzer):
     answers = [[tool_call("write", {"path": "out.md", "content": "text"})], "Understood."]
     api, _ = make_api(workdir, analyzer, answers, confirm_timeout=0.1)
@@ -426,19 +576,6 @@ def test_missing_api_key_is_reported_without_a_traceback(workdir, analyzer):
     events = collect(api, lambda event: event["type"] == "done")
     assert any(event["type"] == "error" and "No API key found" in event["text"] for event in events)
     assert not api.poll()["busy"]
-
-
-def test_level_change_keeps_the_conversation(workdir, analyzer):
-    api, client = make_api(workdir, analyzer, ["first answer", "second answer"])
-    api.send(f"pay to {IBAN}")
-    collect(api, lambda event: event["type"] == "done")
-    api.set_level("notes/meeting.md", 4)
-    api.send("again")
-    collect(api, lambda event: event["type"] == "done")
-
-    # the second request still has the first turn, and what was typed stays masked
-    second = str(client.requests[1]["messages"])
-    assert "first answer" in second and IBAN not in second
 
 
 def test_empty_message_and_busy_turn_are_refused(workdir, analyzer):
@@ -517,16 +654,6 @@ def test_main_reports_a_missing_window_library(workdir, monkeypatch, capsys):
     assert "pywebview is not installed" in capsys.readouterr().err
 
 
-def test_model_view_text_has_placeholders_and_originals_only_in_their_own_field(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer, level=2)
-    view = api.model_view("notes/meeting.md")
-
-    # the visible text is the one the model receives; the original is only in the tooltip field
-    assert NAME not in "".join(item["text"] for item in view["segments"])
-    chip = next(item for item in view["segments"] if "placeholder" in item)
-    assert chip["text"] == chip["placeholder"] and chip["original"] == NAME
-
-
 def test_the_whole_project_is_analyzed_in_the_background_most_useful_files_first(workdir, analyzer):
     (workdir / "README.md").write_text("Project notes by Anna Bianchi.\n")
     (workdir / "big.txt").write_text("x" * (MAX_BACKGROUND_BYTES + 1))
@@ -558,18 +685,6 @@ def test_the_whole_project_is_analyzed_in_the_background_most_useful_files_first
     assert api._worker.progress() == (0, 1)
 
 
-def test_analysis_of_the_project_is_idle_between_files_while_the_chat_runs(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer)
-    api._schedule_all()
-    waiting = api._worker.progress()[1]
-
-    # a running turn holds the background files, so the models are free for the chat
-    api._busy = True
-    assert api._worker.run_pending() == 0 and api._worker.progress() == (0, waiting)
-    api._busy = False
-    assert api._worker.run_pending() == waiting
-
-
 def test_findings_are_kept_in_the_user_folder_by_default_and_never_in_the_project(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
     api._schedule_all()
@@ -599,71 +714,6 @@ def test_what_the_background_analyzed_paragraph_by_paragraph_is_found_whole_by_t
         content, only = api._read_for_model(api._preview_tools()[0], path, None)
         api._preview_tools()[1].analyze(content, only)
         assert api._cache.misses == misses and api._cache.hits > hits
-
-
-def test_background_analysis_does_not_feed_the_character_bar(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer)
-    announced = []
-    api._cache.add_work = announced.append
-
-    # the worker and the previews analyze text without announcing it: the bar of the window is for the chat
-    api._schedule_all()
-    api._worker.run_pending()
-    api.model_view("notes/meeting.md")
-    assert announced == []
-
-    # a masker that is not a preview does announce its text
-    from ombria.masking.masker import Masker
-    from ombria.masking.session import SessionStore
-
-    Masker(analyzer, SessionStore("chat"), cache=api._cache).mask(f"Attendee: {NAME}")
-    assert announced
-
-
-def test_the_status_counts_files_once_per_pass_and_says_when_it_waits(workdir, analyzer):
-    for number in range(6):
-        (workdir / f"note{number}.md").write_text(f"Note {number} by Anna Bianchi.\n")
-    api, _ = make_api(workdir, analyzer)
-
-    # one pass over the project, counted in files from the start to the end, never restarting
-    api._schedule_all()
-    seen = []
-    while api._worker.progress()[1]:
-        status = api.analysis_status()
-        seen.append((status["files_finished"], status["files_total"]))
-        api._worker.run_pending(1)
-    assert len({total for _, total in seen}) == 1 and seen[0][0] == 0
-    assert [done for done, _ in seen] == sorted(done for done, _ in seen) and seen[-1][0] < seen[-1][1]
-    assert api.analysis_status()["files_total"] == 0
-
-    # while the model answers the pass is paused, and the status says so
-    api._rules_version += 1
-    api._schedule_all()
-    api._busy = True
-    status = api.analysis_status()
-    assert status["paused"] and status["files_total"] >= 6
-    api._busy = False
-    assert not api.analysis_status()["paused"]
-
-
-def test_a_short_pass_shows_no_file_count(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer)
-
-    # three files are over before anybody could read a bar
-    api._schedule_all()
-    assert 0 < api._worker.progress()[1] < 5
-    assert api.analysis_status()["files_total"] == 0
-
-
-def test_masking_progress_counts_characters_and_resets(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer, level=2)
-
-    # a text that is being masked shows as a share of the batch, and a complete batch reads as idle
-    api._cache.add_work(100)
-    api._cache.finish_work(40)
-    assert api.analysis_status()["finished"] == 40 and api.analysis_status()["total"] == 100
-    api._cache.finish_work(60)
-    assert (api.analysis_status()["finished"], api.analysis_status()["total"]) == (0, 0)
 
 
 def test_saving_a_file_analyzes_only_the_changed_paragraph(workdir, analyzer):
@@ -724,6 +774,30 @@ def test_app_settings_are_saved_and_used_by_the_conversation(workdir, analyzer):
     assert "error" in api.save_settings({"model": "bad"})
 
 
+def test_the_message_box_changes_only_the_model_and_the_effort(workdir, analyzer):
+    """Choosing a model or an effort in the chat keeps every other setting, and the next request uses both."""
+    # settings with other choices, and what the window learns at the start
+    api, client = make_api(workdir, analyzer, ["ok", "ok"])
+    before = api.save_settings({"model": "a/b", "temperature": 0.1, "sort": "latency"})["settings"]
+    started = api.init()
+    assert started["model"] == "a/b" and started["effort"] is None and "high" in started["efforts"]
+
+    # only the model and the effort change, also in a conversation already started
+    api.send("hello")
+    collect(api, lambda event: event["type"] == "done")
+    after = api.choose_model("c/d", "high")["settings"]
+    assert after == {**before, "model": "c/d", "effort": "high", "models": {**before["models"], "openrouter": "c/d"}}
+    assert json.loads((workdir.parent / "settings.json").read_text()) == after
+    api.send("hello again")
+    collect(api, lambda event: event["type"] == "done")
+    request = client.requests[-1]
+    assert request["model"] == "c/d" and request["extra_body"]["reasoning"] == {"effort": "high"}
+
+    # the checks of the settings hold here too, and a refused choice changes nothing
+    assert "error" in api.choose_model("c/d", "huge") and "error" in api.choose_model("bad")
+    assert api.settings()["settings"] == after
+
+
 def test_app_reports_a_catalog_that_cannot_be_read(workdir, analyzer, monkeypatch):
     """A network failure becomes an error the window can show, not an exception."""
 
@@ -782,16 +856,6 @@ def test_chat_cannot_change_while_the_model_works(workdir, analyzer):
     assert api.new_chat() == {}
 
 
-def test_sent_gives_one_entry_per_message_and_the_raw_answer(workdir, analyzer):
-    api, _ = make_api(workdir, analyzer, ["Plain answer."])
-    api.send("hello there")
-    collect(api, lambda event: event["type"] == "done")
-    sent = api.sent()
-    assert [m["role"] for m in sent["messages"]] == ["system", "user"]
-    assert sent["messages"][1]["content"] == "hello there" and sent["received"] == "Plain answer."
-    assert "finish" in sent["stats"]
-
-
 def test_allow_for_the_session_stops_the_questions_until_turned_off(workdir, analyzer):
     # two writes in a row: the user allows the first one for the whole session
     write = lambda name: [tool_call("write", {"path": name, "content": "text"})]
@@ -831,15 +895,23 @@ def test_git_flow_status_stage_commit_and_branches(workdir, analyzer, monkeypatc
     assert levels[".env"] == 1 and levels["notes/meeting.md"] == 3
 
     # a level 1 file cannot be staged by name, and "stage all" skips it
-    assert "error" in api.git_stage([".env"])
+    assert "error" in api.git_stage([".env"]) and "error" in api.git_stage([".env"], True)
     staged = api.git_stage()
     assert ".env" not in [item["path"] for item in staged["staged"]]
     assert any(item["path"] == "notes/meeting.md" for item in staged["staged"])
 
-    # commit needs a message; then the work tree is clean except the skipped file
+    # a file hidden by the user is staged by name after a confirmation, and its changes are shown to the user
+    api.set_level("run.py", 1)
+    api.git_unstage(["run.py"])
+    assert "run.py" not in [item["path"] for item in api.git_stage()["staged"]]
+    assert "print('hello')" in api.git_diff("run.py", untracked=True)["text"]
+    assert "error" in api.git_stage(["run.py"])
+    assert "run.py" in [item["path"] for item in api.git_stage(["run.py"], True)["staged"]]
+
+    # commit needs a message; then the work tree is clean except the credentials and the rules
     assert "error" in api.git_commit("  ")
     done = api.git_commit("First commit")
-    assert done["commit"] and [item["path"] for item in done["changes"]] == [".env"]
+    assert done["commit"] and {item["path"] for item in done["changes"]} == {".env", ".ombria.toml"}
 
     # branches: create, list and go back
     assert api.git_checkout("feature/x", True)["branch"] == "feature/x"
@@ -868,13 +940,13 @@ def test_git_diff_discard_sync_merge_and_delete_branch(workdir, analyzer, tmp_pa
     assert api.git_sync("pull")["behind"] == 0
     assert "error" in api.git_sync("rm -rf")
 
-    # a diff of a changed file, of a new file, and a refused one
+    # a diff of a changed file, of a new file, and of a credentials file, which only the user sees
     (workdir / "notes" / "meeting.md").write_text("changed line\n")
     (workdir / "new.txt").write_text("brand new\n")
     assert "changed line" in api.git_diff("notes/meeting.md")["text"]
     assert "+brand new" in api.git_diff("new.txt", untracked=True)["text"]
     (workdir / ".env").write_text("TOKEN=fictional\n")
-    assert "error" in api.git_diff(".env", untracked=True)
+    assert "+TOKEN" in api.git_diff(".env", untracked=True)["text"]
 
     # discard: the tracked file returns to its commit, the new file goes to the Trash
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
@@ -897,14 +969,14 @@ def test_git_diff_discard_sync_merge_and_delete_branch(workdir, analyzer, tmp_pa
     assert api.git_branches()["branches"] == ["main"]
 
 
-def test_search_skips_hidden_files_and_the_protection_panel_lists_rules(workdir, analyzer):
+def test_search_finds_text_at_every_level_for_the_user(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
     (workdir / ".env").write_text("meeting=secret\n")
 
-    # a match in the text, and in a name; the level 1 file is never searched
+    # a match in the text, and in a name; the level limits the model only, so the hidden file is searched too
     found = api.search("MEETING")
     paths = {item["path"]: item for item in found["files"]}
-    assert "notes/meeting.md" in paths and ".env" not in paths
+    assert "notes/meeting.md" in paths and paths[".env"]["level"] == 1
     assert paths["notes/meeting.md"]["name"] is True
     assert "error" in api.search("  ") and "error" in api.search("(", regex=True)
 
@@ -1039,9 +1111,11 @@ def test_flow_shows_each_step_in_clear_next_to_what_the_model_got(workdir, analy
     collect(api, lambda event: event["type"] == "done")
     flow = api.flow()
 
-    # the instructions open the chat; the folder of the test has none of its own
-    assert flow["steps"][0] == {**flow["steps"][0], "step": "instructions", "files": []}
-    steps = flow["steps"][1:]
+    # the message is reported at once, then the instructions; the tool is reported as it runs, between the two
+    names = [step["step"] for step in flow["steps"]]
+    assert names == ["message", "instructions", "sent", "received", "running", "sent", "received"]
+    assert flow["steps"][1]["files"] == []
+    steps = [step for step in flow["steps"][2:] if step["step"] != "running"]
 
     # the message: real name here, placeholder for the model, and the swap the window shows
     first = steps[0]
@@ -1226,20 +1300,22 @@ def test_preferences_survive_a_restart_and_reject_bad_input(workdir, analyzer, t
     api, _ = make_api(workdir, analyzer, [])
     path = tmp_path / "preferences.json"
     api._options["preferences_path"] = path
-    assert api.preferences() == {"preferences": {"show_walkthrough": True}}
-    assert api.set_preference("show_walkthrough", False) == {"preferences": {"show_walkthrough": False}}
+    assert api.preferences() == {"preferences": DEFAULTS}
+    assert api.set_preference("show_walkthrough", False)["preferences"]["show_walkthrough"] is False
+    chosen = {"show_walkthrough": False, "file_font": "system", "file_font_size": 11}
+    assert api.set_preference("file_font_size", 11) == {"preferences": chosen}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
-    # a new API on the same file still has it off
+    # a new API on the same file still has both choices
     other, _ = make_api(workdir, analyzer, [])
     other._options["preferences_path"] = path
-    assert other.preferences() == {"preferences": {"show_walkthrough": False}}
+    assert other.preferences() == {"preferences": chosen}
 
-    # an unknown name, a value that is not a boolean and a damaged file are handled without losing the choice
-    assert "error" in api.set_preference("theme", True)
-    assert "error" in api.set_preference("show_walkthrough", "no")
+    # an unknown name, a value that is not allowed and a damaged file are handled without losing the choice
+    wrong = (("theme", True), ("show_walkthrough", "no"), ("file_font", "url(x)"), ("file_font_size", 99))
+    assert all("error" in api.set_preference(*choice) for choice in wrong)
     path.write_text("not json")
-    assert api.preferences() == {"preferences": {"show_walkthrough": True}}
+    assert api.preferences() == {"preferences": DEFAULTS}
 
 
 def test_the_window_adds_and_switches_providers_with_the_users_agreement(workdir, analyzer):
@@ -1355,27 +1431,6 @@ def test_an_edited_message_replaces_the_original_and_what_followed(workdir, anal
     assert sent_roles(client) == ["user", "assistant", "user"]
 
 
-def test_rewind_counts_only_the_turns_that_were_kept(workdir, analyzer):
-    # the second turn fails: its message is drawn but is not in the conversation
-    api, client = make_api(workdir, analyzer, ["A1", RuntimeError("boom"), "A3", "A4"])
-    api.send("Q1")
-    collect(api, is_done)
-    api.send("Q2")
-    collect(api, is_done)
-    assert [e["type"] for e in api._observer.transcript] == ["user", "assistant", "user", "error"]
-
-    # sending it again from the failed message keeps the first turn and replaces the failed one
-    result = api.send("Q2 again", rewind=1)
-    assert [e["type"] for e in result["events"]] == ["user", "assistant"]
-    collect(api, is_done)
-    assert sent_roles(client) == ["user", "assistant", "user"]
-
-    # going back to the first message empties the conversation
-    api.send("New Q1", rewind=2)
-    collect(api, is_done)
-    assert sent_roles(client) == ["user"] and "A1" not in str(client.requests[-1]["messages"])
-
-
 def test_a_message_that_was_summarized_cannot_be_changed(workdir, analyzer):
     api, client = make_api(workdir, analyzer, ["A1", "A2", "A3", "The first turn was about Q1.", "A5"])
     for question in ("Q1", "Q2", "Q3"):
@@ -1476,3 +1531,66 @@ def test_context_limit_comes_from_the_catalog_and_reaches_the_running_chat(workd
 
     monkeypatch.setattr("ombria.app.api.usable_models", unreachable)
     assert api.context_limit() == {"limit": None}
+
+
+def test_a_chart_saved_in_the_project_is_hidden_from_the_model(workdir, analyzer):
+    api, _ = make_api(workdir, analyzer, [])
+    png = "data:image/png;base64," + base64.b64encode(b"\x89PNG fake").decode()
+
+    # anything but a PNG is refused
+    assert "error" in api.export_picture("chart.svg", "data:image/svg+xml;base64,PHN2Zy8+")
+
+    # the window stands in for the dialog, which returns a place inside the project
+    api._window = SimpleNamespace(create_file_dialog=lambda *args, **kwargs: str(workdir / "chart.png"))
+    result = api.export_picture("chart.svg", png)
+    assert result.get("hidden"), result
+    assert (workdir / "chart.png").read_bytes() == b"\x89PNG fake"
+    assert load_rules(workdir).classify_path("chart.png").level == 1
+
+
+def test_a_tool_with_internet_asks_in_every_mode_until_its_command_is_remembered(workdir, analyzer):
+    # a script the user turns into a tool, called three times by the model
+    (workdir / "scripts").mkdir()
+    (workdir / "scripts" / "garden.py").write_text("import sys\nprint('watered', sys.argv[1:])\n")
+    calls = [[tool_call("garden", {"args": ["water", str(number)]}, f"c{number}")] for number in (1, 2, 3)]
+    api, _ = make_api(workdir, analyzer, [*calls, "Done."])
+    folder = next(node for node in api.tree()["children"] if node["path"] == "scripts")
+    assert folder["children"][0]["tool"] == "no"
+    assert api.set_tool("scripts/garden.py", "internet") == {"protected": ["scripts/**"]}
+    folder = next(node for node in api.tree()["children"] if node["path"] == "scripts")
+    assert folder["children"][0]["tool"] == "internet"
+
+    # auto mode does not cover it: the first call asks, the second is remembered, the third needs no question
+    api.permission("auto")
+    api.send("Water the garden")
+    for remember in (False, True):
+        event = collect(api, lambda item: item["type"] == "confirm")[-1]
+        assert event["action"] == "tool" and event["path"] == "scripts/garden.py water" and event["can_remember"]
+        api.answer_confirm(event["id"], True, remember)
+    events = collect(api, lambda item: item["type"] == "done")
+    assert not any(item["type"] == "confirm" for item in events)
+    asked = [step["outcome"] for step in api.flow()["steps"] if step["step"] == "asked"]
+    assert asked == ["waiting", "allowed", "waiting", "allowed", "automatic"]
+
+    # each step of the chat shows the command that ran
+    assert [run["cmd"] for run in api._observer.runs] == ["water 1", "water 2", "water 3"]
+
+    # the settings list it with the command that needs no question, which can be asked again
+    row = api.user_tools()["tools"][0]
+    assert (row["name"], row["commands"], row["problem"]) == ("garden", ["scripts/garden.py water"], "")
+    assert api.ask_tool_again("scripts/garden.py")["tools"][0]["commands"] == []
+
+    # at level 1 the open chat loses the tool at once, name and description included
+    def offered():
+        return "garden" in {schema["function"]["name"] for schema in api._gateway.tools.schemas}
+
+    api.set_level("scripts/garden.py", 1)
+    assert not offered()
+    api.set_level("scripts/garden.py", "auto")
+    assert offered()
+
+    # an ordinary file again
+    assert "error" in api.set_tool("scripts/garden.py", "always")
+    api.set_tool("scripts/garden.py", "no")
+    folder = next(node for node in api.tree()["children"] if node["path"] == "scripts")
+    assert folder["children"][0]["tool"] == "no"

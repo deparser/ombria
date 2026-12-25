@@ -17,8 +17,8 @@ the word frequencies of the tokenizer that comes with the Bastion model.
 
 Libraries: [Presidio](https://github.com/microsoft/presidio) (MIT), [spaCy](https://spacy.io) (MIT, blank pipeline
 only), [GLiNER](https://github.com/urchade/GLiNER) (Apache-2.0), [Transformers](https://github.com/huggingface/transformers)
-(Apache-2.0), [PyTorch](https://pytorch.org) (BSD-3-Clause), [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
-(MIT), [pywebview](https://pywebview.flowrl.com) (BSD-3-Clause), [CodeMirror 6](https://codemirror.net) (MIT),
+(Apache-2.0), [PyTorch](https://pytorch.org) (BSD-3-Clause),
+[pywebview](https://pywebview.flowrl.com) (BSD-3-Clause), [CodeMirror 6](https://codemirror.net) (MIT),
 [xterm.js](https://xtermjs.org) (MIT), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT),
 [OpenAI Python SDK](https://github.com/openai/openai-python) (Apache-2.0, used to talk to OpenRouter),
 [huggingface_hub](https://github.com/huggingface/huggingface_hub) (Apache-2.0),

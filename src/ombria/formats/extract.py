@@ -237,7 +237,7 @@ def _extract_eml(path: Path) -> ExtractedDocument:
     return document
 
 
-def _cell_text(value: object) -> str:
+def cell_text(value: object) -> str:
     """
     Convert a spreadsheet cell to a string.
 
@@ -267,7 +267,7 @@ def _extract_xlsx(path: Path) -> ExtractedDocument:
                 if len(rows) >= MAX_SHEET_ROWS:
                     document.warnings.append(f"sheet '{sheet.title}' truncated to {MAX_SHEET_ROWS} rows")
                     break
-                rows.append([_cell_text(value) for value in row])
+                rows.append([cell_text(value) for value in row])
             document.tables[sheet.title] = rows
     finally:
         workbook.close()
@@ -293,7 +293,7 @@ def _extract_xls(path: Path) -> ExtractedDocument:
         if sheet.nrows > MAX_SHEET_ROWS:
             document.warnings.append(f"sheet '{sheet.name}' truncated to {MAX_SHEET_ROWS} rows")
         document.tables[sheet.name] = [
-            [_cell_text(value) for value in sheet.row_values(index)] for index in range(row_count)
+            [cell_text(value) for value in sheet.row_values(index)] for index in range(row_count)
         ]
 
     # return the tables

@@ -1,5 +1,5 @@
 /*
- * The two lanes of a conversation, shared by the flow window and the Detail tab of a chat (flowview.js draws them).
+ * The two lanes of a conversation, in the Detail tab of a chat (flowview.js draws them).
  * This computer on the left, the model on the right, and in the middle the edge of the computer: a dashed line that
  * every message crosses as an arrow, labelled with what Ombria did. Narrower than 560px, the lanes stack.
  */
@@ -24,8 +24,8 @@
 .lane-name.here b::before, .lane-name.model b::after { content: ''; width: 7px; height: 7px; border-radius: 50%; }
 .lane-name.here b::before { background: var(--lv4); }
 .lane-name.model { align-items: flex-end; text-align: right; }
-.lane-name.model b { color: var(--accent); }
-.lane-name.model b::after { background: var(--accent); }
+.lane-name.model b { color: var(--text-bright); }
+.lane-name.model b::after { background: var(--text-soft); }
 .lane-name.middle { align-items: center; justify-content: center; }
 .lane-name.middle b { color: var(--text-soft); }
 
@@ -51,7 +51,7 @@
 /* a card of a lane: plain on this side, the model's blue background on the other */
 .lane-row { position: relative; z-index: 1; align-items: start; }
 .lane-card { min-width: 0; padding: var(--space-xs) var(--space-sm) var(--space-sm); border: var(--line); border-radius: var(--radius-md); background: var(--bg-term); }
-.lane-card.model { background: var(--bg-model); border-color: var(--border-selected); }
+.lane-card.model { background: var(--bg-model); border-color: var(--border-strong); }
 .lane-card.none { background: transparent; }
 .lane-who { margin-bottom: var(--space-3xs); font-size: var(--fs-label); color: var(--text-dim); }
 .lane-text {
@@ -62,7 +62,7 @@
 .lane-more { display: block; margin-top: var(--space-2xs); padding: 0; border: 0; background: none; color: var(--accent); font: var(--fs-label) var(--sans); text-decoration: underline; cursor: pointer; }
 
 /* a real value on this side and its placeholder on the other, in the color of the Masked level */
-.lanes mark { padding: 0 2px; border-radius: var(--radius-xs); background: #e3c04d1f; color: var(--lv3); }
+.lanes mark { padding: 0 2px; border-radius: var(--radius-xs); background: #f0e0681f; color: var(--lv3); }
 .lanes mark.secret { background: #ff7b721f; color: var(--lv1); }
 .lanes mark.real { background: transparent; color: var(--text-bright); box-shadow: inset 0 -1px 0 var(--lv3); }
 
@@ -81,7 +81,7 @@
 .lane-mid { display: flex; flex-direction: column; align-items: center; gap: var(--space-2xs); padding-top: 22px; color: var(--text-dim); }
 .lane-mid.masked { color: var(--lv3); }
 .lane-mid.structure { color: var(--lv2); }
-.lane-mid.blocked { color: var(--lv1); }
+.lane-mid.blocked, .lane-mid.unchecked { color: var(--lv1); }
 .lane-arrow { position: relative; width: 100%; height: 2px; border-radius: 1px; background: currentColor; }
 .lane-arrow::after { content: ''; position: absolute; top: 50%; transform: translateY(-50%); border: 5px solid transparent; }
 .lane-mid.out .lane-arrow::after { right: -3px; border-left: 7px solid currentColor; border-right: 0; }

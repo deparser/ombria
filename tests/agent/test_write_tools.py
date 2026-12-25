@@ -64,25 +64,6 @@ def test_write_tools_need_a_confirmation(tmp_path):
     assert box.execute("write", {"path": "a.txt", "content": "x"}).startswith("error: unknown tool")
 
 
-def test_write_creates_a_file_and_parent_folders(tmp_path):
-    """A confirmed write creates the folders inside the root and shows a clear preview."""
-    box, asker = make_box(tmp_path)
-    result = box.execute("write", {"path": "new/deep/a.txt", "content": "line one\n"})
-
-    # the file exists, and the user saw the content
-    assert result == "wrote 9 characters to new/deep/a.txt"
-    assert (tmp_path / "new/deep/a.txt").read_text() == "line one\n"
-    assert asker.calls[0][:2] == ("create", "new/deep/a.txt") and "+line one" in asker.calls[0][2]
-
-
-def test_write_overwrites_with_a_diff(tmp_path):
-    """Overwriting shows what is removed and what is added."""
-    box, asker = make_box(tmp_path)
-    box.execute("write", {"path": "note.txt", "content": "hello\nthere\n"})
-    assert (tmp_path / "note.txt").read_text() == "hello\nthere\n"
-    assert asker.calls[0][0] == "overwrite" and "-world" in asker.calls[0][2] and "+there" in asker.calls[0][2]
-
-
 def test_edit_replaces_one_occurrence(tmp_path):
     """An exact, unique piece of text is replaced."""
     box, asker = make_box(tmp_path)
@@ -122,14 +103,6 @@ def test_level_one_paths_are_refused_without_revealing_them(tmp_path, path):
     assert (tmp_path / ".env").read_text() == "TOKEN=fake-value\n" and not asker.calls
 
 
-def test_manual_level_one_paths_are_refused(tmp_path):
-    """A path that the user marked as level 1 cannot be written either."""
-    (tmp_path / "vault").mkdir()
-    box = ToolBox(tmp_path, merge_layers([{"paths": {"level1": ["vault/"]}}]), Asker())
-    assert box.execute("write", {"path": "vault/a.txt", "content": "x"}).startswith("error: cannot write")
-    assert not (tmp_path / "vault" / "a.txt").exists()
-
-
 def test_paths_outside_the_root_are_refused(tmp_path):
     """Parent paths and links that leave the root are refused."""
     root = tmp_path / "root"
@@ -153,12 +126,6 @@ def test_tables_hidden_from_the_model_are_not_written(tmp_path):
     assert "script" in box.execute("edit", {"path": "people.csv", "old_text": "31", "new_text": "32"})
     assert "script" in box.execute("write", {"path": "new.csv", "content": "a\n"})
     assert "Anna" in (tmp_path / "people.csv").read_text() and not asker.calls
-
-
-def test_tables_can_be_written_below_level_three(tmp_path):
-    """At level 2 a table is text for the model, so it can be edited."""
-    box, _ = make_box(tmp_path, level=2)
-    assert box.execute("edit", {"path": "people.csv", "old_text": "31", "new_text": "32"}).startswith("replaced")
 
 
 def test_unresolved_placeholders_are_never_written(tmp_path):

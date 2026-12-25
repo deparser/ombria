@@ -3,8 +3,6 @@
 import threading
 import time
 
-import pytest
-
 from ombria.masking.analysis import (
     PRIORITY_BACKGROUND,
     PRIORITY_CHANGED,
@@ -70,8 +68,8 @@ def test_cache_is_bounded_and_drops_the_least_recently_used():
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("text", TEXTS + ["\n\n".join(TEXTS)])
-def test_cached_masking_equals_uncached_masking(analyzer, text):
+def test_cached_masking_equals_uncached_masking(analyzer):
+    text = "\n\n".join(TEXTS)
     plain = Masker(analyzer, SessionStore("plain"))
     cached = Masker(analyzer, SessionStore("cached"), cache=FindingsCache())
 

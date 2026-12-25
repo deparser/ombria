@@ -8,14 +8,16 @@
  * The libraries are vendored ES modules (see scripts/vendor_web.py): no build step and no network. Text from files
  * is only ever given to the libraries as text, never as HTML.
  */
-import { Compartment, EditorState, RangeSetBuilder } from '@codemirror/state';
+import { Compartment, EditorState, RangeSet, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import {
-  Decoration, EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap,
-  lineNumbers,
+  Decoration, EditorView, GutterMarker, drawSelection, gutter, highlightActiveLine, highlightActiveLineGutter,
+  highlightSpecialChars, keymap, lineNumbers,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentLess, indentMore } from '@codemirror/commands';
+import {
+  defaultKeymap, history, historyKeymap, indentLess, indentMore, redo, selectAll, toggleComment, undo,
+} from '@codemirror/commands';
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting } from '@codemirror/language';
-import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
 import { python } from '@codemirror/lang-python';
 import { json } from '@codemirror/lang-json';
 import { markdown } from '@codemirror/lang-markdown';
@@ -86,6 +88,7 @@ export const ICONS = {
   minus: { d: 'M3 8h10' },
   more: { d: 'M3.500 8a.8.8 0 100 .01 M8 8a.8.8 0 100 .01 M12.500 8a.8.8 0 100 .01' },
   undo: { d: 'M5.500 3.500L3 6l2.500 2.500 M3 6h6.500a3 3 0 010 6H6' },
+  redo: { d: 'M10.500 3.500L13 6l-2.500 2.500 M13 6H6.500a3 3 0 000 6H10' },
   open: { d: 'M6 3h7v7 M13 3L6 10' },
   dot: { d: 'M8 5.500a2.500 2.500 0 100 5 2.500 2.500 0 100-5', fill: true },
   split: { d: 'M2 3h12v10H2z M8 3v10' },
@@ -231,37 +234,48 @@ export function closeFloatingMenu() {
 }
 
 /**
- * Open the floating menu: a list of `.ctx-item` buttons, separators and titles. Only one is open at a time. It is
- * kept inside the window, takes the keyboard on its first entry, and answers to the arrows, Home, End and Escape.
+ * Open the floating menu: a list of `.ctx-item` buttons, separators and titles, or a search field over a list of
+ * models. Only one is open at a time. It is kept inside the window, takes the keyboard on its active entry or else on
+ * the first one, and answers to the arrows, Home, End and Escape.
  * @param {Array<HTMLElement>} items the entries
  * @param {Object} place `x` and `y` for the top left corner, or `above` (a rect: the menu opens above it) or `below`
  *   (a rect: the menu opens under it)
- * @param {Object} [options] `onEscape`, called after Escape closed the menu (to give the keyboard back)
+ * @param {Object} [options] `onEscape`, called after Escape closed the menu (to give the keyboard back), `className`,
+ *   and `role` and `label` for a menu that is more than a list of commands
  * @returns {HTMLElement} the menu
  */
 export function showFloatingMenu(items, place, options = {}) {
   // one menu at a time
   closeFloatingMenu();
-  const menu = h('div', { id: MENU_ID, role: 'menu' }, items);
+  const menu = h('div', {
+    id: MENU_ID, role: options.role || 'menu', class: options.className || '',
+    ...(options.label ? { 'aria-label': options.label } : {}),
+  }, items);
   document.body.append(menu);
 
   // the place asked for, kept inside the window
   const margin = 4;
   let left = place.x ?? (place.above || place.below).left;
-  let top = place.y ?? (place.above ? place.above.top - menu.offsetHeight - margin : place.below.bottom + 2);
   left = Math.min(left, window.innerWidth - menu.offsetWidth - margin);
-  top = Math.min(top, window.innerHeight - menu.offsetHeight - margin);
   menu.style.left = `${Math.max(0, left)}px`;
-  menu.style.top = `${Math.max(0, top)}px`;
+  const lowest = window.innerHeight - menu.offsetHeight - margin;
+  if (place.above) {
+    // held by its bottom edge, so it stays on its button when its content changes
+    menu.style.bottom = `${Math.max(0, Math.min(window.innerHeight - place.above.top + margin, lowest))}px`;
+  } else {
+    menu.style.top = `${Math.max(0, Math.min(place.y ?? place.below.bottom + 2, lowest))}px`;
+  }
 
   // keyboard: arrows move between the enabled entries, Escape closes
-  const entries = () => [...menu.querySelectorAll('.ctx-item:not(:disabled)')];
-  if (entries().length) entries()[0].focus();
+  const entries = () => [...menu.querySelectorAll('.ctx-item:not(:disabled), .model-item, input')];
+  (menu.querySelector('.ctx-item.active:not(:disabled)') || entries()[0])?.focus();
   menu.addEventListener('keydown', (event) => {
     const list = entries();
     const at = list.indexOf(document.activeElement);
     const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 };
-    if (event.key in moves && list.length) {
+    // in a search field Home and End move the cursor of the text
+    const inText = event.target instanceof HTMLInputElement && (event.key === 'Home' || event.key === 'End');
+    if (event.key in moves && list.length && !inText) {
       event.preventDefault();
       list[(moves[event.key] + list.length) % list.length].focus();
     } else if (event.key === 'Escape') {
@@ -287,11 +301,16 @@ const LANGUAGES = {
 
 // the tokens of the app (base.css), so the editor matches the rest of the window
 const THEME = EditorView.theme({
-  '&': { height: '100%', backgroundColor: 'var(--bg-editor)', color: 'var(--text-bright)', fontSize: 'var(--fs-body)' },
-  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '20px' },
+  '&': { height: '100%', backgroundColor: 'var(--bg-editor)', color: 'var(--text-bright)', fontSize: 'var(--file-size)' },
+  '.cm-scroller': { fontFamily: 'var(--file-font)', lineHeight: 'var(--file-line)' },
   '.cm-content': { padding: '12px 0', caretColor: 'var(--accent)' },
   '.cm-gutters': { backgroundColor: 'var(--bg-editor)', color: 'var(--text-dim)', border: 'none' },
   '.cm-lineNumbers .cm-gutterElement': { padding: '0 10px 0 12px', minWidth: '32px' },
+  '.cm-breakpoints': { cursor: 'pointer' },
+  '.cm-breakpoints .cm-gutterElement': { width: '16px', paddingLeft: '4px' },
+  '.cm-breakpoint-dot': {
+    display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', backgroundColor: 'var(--danger-text)',
+  },
   '.cm-activeLine': { backgroundColor: 'var(--overlay-faint)' },
   '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text-bright)' },
   '&.cm-focused .cm-cursor': { borderLeftColor: 'var(--accent)' },
@@ -346,10 +365,95 @@ function common() {
 const PROSE_PATTERN = /\.(md|markdown|txt|rst|text)$/i;
 
 /**
+ * Measure the text of every editor again, after its font or its size changed.
+ */
+export function remeasureEditors() {
+  // CodeMirror keeps the height of a line, and does not see a change of the CSS variables
+  for (const el of document.querySelectorAll('.cm-editor')) EditorView.findFromDOM(el)?.requestMeasure();
+}
+
+// ---------------------------------------------------------------- breakpoints
+
+// The lines where the debugger stops, by file, counted from 1. They outlive the editor state of their file.
+const stops = new Map();
+
+// the dot in the margin
+const stopMarker = new (class extends GutterMarker {
+  toDOM() { return h('span', { class: 'cm-breakpoint-dot', title: 'Breakpoint' }); }
+})();
+
+// set or remove the breakpoint of the line starting at a position
+const toggleStop = StateEffect.define();
+
+// the breakpoints of one editor state: they move with their lines while the text is edited
+const stopField = StateField.define({
+  create: () => RangeSet.empty,
+  update(set, transaction) {
+    let next = set.map(transaction.changes);
+    for (const effect of transaction.effects) {
+      if (!effect.is(toggleStop)) continue;
+      let found = false;
+      next.between(effect.value, effect.value, () => { found = true; });
+      next = next.update(found
+        ? { filter: (from) => from !== effect.value }
+        : { add: [stopMarker.range(effect.value)] });
+    }
+    return next;
+  },
+});
+
+/**
+ * The extensions that show and toggle the breakpoints of a Python file.
+ * @param {string} path the file
+ * @param {string} text its text
+ * @returns {Array} the extensions
+ */
+function breakpointExtensions(path, text) {
+  // the lines kept for this file are marked again in the new state
+  const lines = text.split('\n');
+  const starts = [0];
+  for (const line of lines) starts.push(starts[starts.length - 1] + line.length + 1);
+  const kept = [...(stops.get(path) || [])].filter((number) => number <= lines.length).sort((a, b) => a - b);
+  return [
+    stopField.init(() => RangeSet.of(kept.map((number) => stopMarker.range(starts[number - 1])))),
+    gutter({
+      class: 'cm-breakpoints',
+      markers: (view) => view.state.field(stopField),
+      initialSpacer: () => stopMarker,
+      domEventHandlers: {
+        mousedown(view, line) { view.dispatch({ effects: toggleStop.of(line.from) }); return true; },
+      },
+    }),
+  ];
+}
+
+/**
+ * Keep the breakpoints of a file as its editor state has them now.
+ * @param {string} path the file
+ * @param {EditorState} state its state
+ */
+function keepStops(path, state) {
+  const set = state.field(stopField, false);
+  if (!set) return;
+  const lines = new Set();
+  for (const cursor = set.iter(); cursor.value; cursor.next()) lines.add(state.doc.lineAt(cursor.from).number);
+  if (lines.size) stops.set(path, lines);
+  else stops.delete(path);
+}
+
+/**
+ * The breakpoints of every file.
+ * @returns {Object} the lines, by path
+ */
+export function breakpoints() {
+  return Object.fromEntries([...stops].map(([path, lines]) => [path, [...lines]]));
+}
+
+/**
  * Create the editor of the real files: one editor state per open file, so each keeps its own undo history.
  * @param {HTMLElement} parent where it is drawn
  * @param {function(string, string): void} onChange called with the path and the new text after each edit
- * @returns {Object} `show(path, text, readOnly)`, `forget(path)`, `focus()`
+ * @returns {Object} `show(path, text, readOnly)`, `forget(path)`, `command(name)`, `focus()`
  */
 export function createEditor(parent, onChange) {
   // the read-only switch can change without losing the history
@@ -361,6 +465,7 @@ export function createEditor(parent, onChange) {
     dispatchTransactions(transactions) {
       view.update(transactions);
       states.set(current, view.state);
+      keepStops(current, view.state);
       if (transactions.some((transaction) => transaction.docChanged)) onChange(current, view.state.doc.toString());
     },
   });
@@ -385,6 +490,8 @@ export function createEditor(parent, onChange) {
     return EditorState.create({
       doc: text,
       extensions: [
+        // the margin of the breakpoints comes before the line numbers
+        ...(/\.py$/i.test(path) ? breakpointExtensions(path, text) : []),
         common(), history(), indentOnInput(), keymap.of([...historyKeymap, ...tabKeys]), forgetEscape, languageFor(path),
         readOnly.of(EditorState.readOnly.of(locked)), EditorView.editable.of(true),
         // notes and documents wrap their long lines, like the view of the model; code keeps one line per line
@@ -401,10 +508,15 @@ export function createEditor(parent, onChange) {
      * @param {boolean} locked true if it cannot be edited
      */
     show(path, text, locked) {
+      // the file on screen with the same text, as after a save, only changes its lock and stays where it is
       let state = states.get(path);
-      if (!state) state = fresh(path, text, locked);
-      else if (state.doc.toString() !== text) state = fresh(path, text, locked);
-      else state = state.update({ effects: readOnly.reconfigure(EditorState.readOnly.of(locked)) }).state;
+      const lock = readOnly.reconfigure(EditorState.readOnly.of(locked));
+      if (path === current && state && state.doc.toString() === text) {
+        view.dispatch({ effects: lock });
+        return;
+      }
+      if (!state || state.doc.toString() !== text) state = fresh(path, text, locked);
+      else state = state.update({ effects: lock }).state;
       states.set(path, state);
       current = path;
       view.setState(state);
@@ -422,6 +534,29 @@ export function createEditor(parent, onChange) {
       const line = view.state.doc.line(Math.min(Math.max(1, number), view.state.doc.lines));
       view.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: 'center' }) });
       view.focus();
+    },
+    /**
+     * Run a command of the Edit and Run menus on the file shown.
+     * @param {string} name `undo`, `redo`, `cut`, `copy`, `paste`, `selectAll`, `find`, `comment` or `breakpoint`
+     * @returns {Promise<boolean>} false when the clipboard cannot be read from the menu
+     */
+    async command(name) {
+      // the keyboard goes back to the text, where the commands of the clipboard act
+      view.focus();
+      const commands = { undo, redo, selectAll, find: openSearchPanel, comment: toggleComment };
+      if (commands[name]) commands[name](view);
+      else if (name === 'breakpoint') {
+        view.dispatch({ effects: toggleStop.of(view.state.doc.lineAt(view.state.selection.main.head).from) });
+      } else if (name === 'cut' || name === 'copy') document.execCommand(name);
+      else if (name === 'paste' && !view.state.readOnly) {
+        try {
+          const text = await navigator.clipboard.readText();
+          view.dispatch(view.state.replaceSelection(text), { userEvent: 'input.paste' });
+        } catch {
+          return false;
+        }
+      }
+      return true;
     },
     /** Give the keyboard to the editor. */
     focus() { view.focus(); },
