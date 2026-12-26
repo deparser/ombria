@@ -73,7 +73,7 @@ export function fromClipboard(text) {
  * @param {HTMLElement} el where it is drawn
  * @param {Object} actions what the window does, each with the file first: `edit(path, change)`, which returns a promise
  *   of whether the table changed, `step(path, name)` and `canStep(path, name)` for `undo` and `redo`; and
- *   `refuse(message)`, which shows why nothing happened; then
+ *   `refuse(message)`, which shows why nothing happened; then `freezeFirstColumn()`, the default for a table, and
  *   `widths(table)` and `setWidths(table, widths)` for the column widths chosen by the user
  * @returns {Object} `show(path, view)`, `note(text, button)`, `shown()`, `commit()` and `focus()`
  */
@@ -212,7 +212,7 @@ export function createTableView(el, actions) {
    * @returns {{rows: number, cols: number}} how many rows and columns stay in sight, never more than there are
    */
   function freezeOf() {
-    const saved = freezes[place()] || {};
+    const saved = freezes[place()] || { cols: actions.freezeFirstColumn() ? 1 : 0 };
     return { rows: Math.min(saved.rows || 0, sheet.rows.length), cols: Math.min(saved.cols || 0, width()) };
   }
 
@@ -223,8 +223,8 @@ export function createTableView(el, actions) {
   function freeze(next) {
     // the tables of the other groups may have changed the list meanwhile
     freezes = allFreezes();
-    if (next.rows || next.cols) freezes[place()] = next;
-    else delete freezes[place()];
+    // nothing frozen is a choice too, which wins over the default
+    freezes[place()] = next;
     try { localStorage.setItem(FREEZE_KEY, JSON.stringify(freezes)); } catch (error) { /* keep it in memory */ }
     placeFrozen();
     drawBar();

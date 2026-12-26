@@ -1325,7 +1325,7 @@ def test_preferences_survive_a_restart_and_reject_bad_input(workdir, analyzer, t
     api._options["preferences_path"] = path
     assert api.preferences() == {"preferences": DEFAULTS}
     assert api.set_preference("show_walkthrough", False)["preferences"]["show_walkthrough"] is False
-    chosen = {"show_walkthrough": False, "file_font": "system", "file_font_size": 11}
+    chosen = {**DEFAULTS, "show_walkthrough": False, "file_font_size": 11}
     assert api.set_preference("file_font_size", 11) == {"preferences": chosen}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 

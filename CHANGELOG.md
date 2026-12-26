@@ -4,6 +4,8 @@
 
 - Table view: drag the edge of a column to resize it, double click the edge to fit it to its content, or reset all the
   widths from the Column menu. The widths are kept in `~/.ombria/columns.json`.
+- Settings → Defaults: open CSV and TSV files as a table or as text (a table by default now), keep the first column of
+  tables in sight, file font and size, and “Get started” at startup.
 - Fixed: Stop now ends the turn while the model is answering, instead of showing the answer when it arrives.
 - Fixed: the chat stays at the end of the conversation when you switch tabs or move panels.
 

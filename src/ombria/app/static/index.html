@@ -303,11 +303,12 @@
         <h2 id="settings-title" class="sheet-title">Settings</h2>
         <button type="button" id="settings-close" class="icon-btn" data-icon="close" aria-label="Close"></button>
       </div>
-      <!-- three tabs: the model and its key, what stays private, and the tools of the user -->
+      <!-- four tabs: the model and its key, what stays private, the tools of the user and the defaults of the window -->
       <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings">
         <button id="settings-tab-model" class="sub-tab active" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-model" data-pane="model">Model</button>
         <button id="settings-tab-privacy" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-privacy" data-pane="privacy" tabindex="-1">Privacy</button>
         <button id="settings-tab-tools" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-tools" data-pane="tools" tabindex="-1">Tools</button>
+        <button id="settings-tab-defaults" class="sub-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-defaults" data-pane="defaults" tabindex="-1">Defaults</button>
       </div>
       <div class="sheet-body">
         <div id="settings-pane-model" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-model">
@@ -435,6 +436,22 @@
               </ol>
             </div>
           </details>
+        </div>
+        <div id="settings-pane-defaults" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-defaults" hidden>
+          <!-- how files are shown: each choice applies and is saved at once -->
+          <p class="hint">How the window shows your files. Changes here apply at once; Save is not needed.</p>
+          <label class="field"><span>Open CSV and TSV files as</span>
+            <select id="default-table" class="field-input"><option value="table">Table</option><option value="text">Text</option></select></label>
+          <label class="field check"><input id="default-freeze" type="checkbox">
+            <span>Keep the first column of a table in sight, unless you change it for that table</span></label>
+          <div class="field-grid">
+            <label class="field"><span>File font</span><select id="default-font" class="field-input"></select></label>
+            <label class="field"><span>File text size</span>
+              <input id="default-size" class="field-input" type="number" step="1" min="9" max="32"></label>
+            </div>
+          </div>
+          <label class="field check"><input id="default-walkthrough" type="checkbox">
+            <span>Show “Get started” at startup while some files are not classified</span></label>
         </div>
         <div id="settings-error" class="error-note" role="alert" hidden></div>
       </div>

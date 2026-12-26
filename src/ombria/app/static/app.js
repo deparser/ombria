@@ -58,7 +58,9 @@ import { createViewer } from './viewer.js';
     gitNote: '',
     searchOptions: { case: false, regex: false },
     // the choices of the window that Python keeps between runs; the walkthrough opens at startup until turned off
-    preferences: { show_walkthrough: true, file_font: 'system', file_font_size: 13 },
+    preferences: {
+      show_walkthrough: true, file_font: 'system', file_font_size: 13, table_on_open: true, freeze_first_column: false,
+    },
     // the column widths the user chose, by table; Python keeps them
     widths: {},
     project: '',
@@ -74,7 +76,7 @@ import { createViewer } from './viewer.js';
     marked: new Set(),
     tabs: [],
     view: false,
-    // whether csv and tsv files are shown as a table instead of their text
+    // whether csv and tsv files are shown as a table instead of their text; it starts from the preferences
     table: false,
     viewTimer: 0,
     // the last message sent, for the button that tries a failed turn again
@@ -1524,6 +1526,7 @@ import { createViewer } from './viewer.js';
     frame.modelView = createModelView(frame.modelEl);
     frame.tableView = createTableView(frame.tableEl, {
       edit: editTable, step: stepTable, canStep: canStepTable, refuse: (message) => failed({ error: message }),
+      freezeFirstColumn: () => state.preferences.freeze_first_column,
       widths: (table) => state.widths[table] || {},
       setWidths: async (table, widths) => {
         state.widths[table] = widths;
@@ -1534,7 +1537,8 @@ import { createViewer } from './viewer.js';
     // the model's view and the table view exclude each other
     frame.btnView.addEventListener('click', () => {
       state.view = !state.view;
-      if (state.view) state.table = false;
+      // leaving the model's view goes back to the default for csv and tsv files
+      state.table = !state.view && state.preferences.table_on_open;
       renderEditor();
     });
     frame.btnTable.addEventListener('click', () => {
@@ -2946,6 +2950,7 @@ import { createViewer } from './viewer.js';
     },
     { id: 'settings.model', title: 'Model settings…', menu: 'settings', run: () => openSettings() },
     { id: 'settings.tools', title: 'Tools of the model…', menu: 'settings', run: () => openSettings('tools') },
+    { id: 'settings.defaults', title: 'Defaults…', menu: 'settings', run: () => openSettings('defaults') },
     { id: 'file.larger', title: 'Larger file text (⌘+)', menu: 'settings', run: () => resizeFile(1) },
     { id: 'file.smaller', title: 'Smaller file text (⌘−)', menu: 'settings', run: () => resizeFile(-1) },
     { id: 'file.normal', title: 'Normal file text (⌘0)', menu: 'settings', run: () => resizeFile(0) },
@@ -5027,7 +5032,7 @@ import { createViewer } from './viewer.js';
 
   /**
    * Show one tab of the settings; the tools are listed when their tab is opened.
-   * @param {string} pane model, privacy or tools
+   * @param {string} pane model, privacy, tools or defaults
    */
   function setSettingsTab(pane) {
     for (const button of document.querySelectorAll('#settings-tabs .sub-tab')) {
@@ -5037,11 +5042,12 @@ import { createViewer } from './viewer.js';
       button.tabIndex = active ? 0 : -1;
       $(`settings-pane-${button.dataset.pane}`).hidden = !active;
     }
-    // the tools apply at once: without a change waiting in another tab, there is nothing to save or cancel
-    const applied = pane === 'tools' && !settingsState.dirty;
+    // tools and defaults apply at once: without a change waiting in another tab, there is nothing to save or cancel
+    const applied = (pane === 'tools' || pane === 'defaults') && !settingsState.dirty;
     $('settings-save').hidden = applied;
     $('settings-cancel').textContent = applied ? 'Close' : 'Cancel';
     if (pane === 'tools') showUserTools();
+    if (pane === 'defaults') showDefaults();
   }
 
   /**
@@ -5101,6 +5107,31 @@ import { createViewer } from './viewer.js';
     // the list was drawn again: the keyboard goes back to the choice of the same script, or to the one that adds one
     const same = [...document.querySelectorAll('#tools-list select')].find((item) => item.dataset.path === node.path);
     (same || $('tool-script')).focus();
+  }
+
+  /** Show the saved choices in the tab of the defaults. */
+  function showDefaults() {
+    const { preferences } = state;
+    $('default-table').value = preferences.table_on_open ? 'table' : 'text';
+    $('default-freeze').checked = preferences.freeze_first_column;
+    $('default-font').replaceChildren(...Object.entries(FILE_FONTS).map(([id, [title]]) => h('option', { value: id, text: title })));
+    $('default-font').value = preferences.file_font;
+    $('default-size').value = preferences.file_font_size;
+    $('default-walkthrough').checked = preferences.show_walkthrough;
+  }
+
+  /**
+   * Save one default, and use it at once.
+   * @param {string} name the preference
+   * @param {boolean|number|string} value the new value
+   */
+  async function saveDefault(name, value) {
+    const saved = await call('set_preference', name, value);
+    if (failed(saved)) { showDefaults(); return; }
+    Object.assign(state.preferences, saved.preferences);
+    if (name === 'table_on_open') state.table = value && !state.view;
+    applyFileText();
+    renderEditor();
   }
 
   /**
@@ -5774,6 +5805,16 @@ import { createViewer } from './viewer.js';
     });
     $('settings-tabs').addEventListener('keydown', settingsTabKey);
     returning.observe($('sent-lanes'));
+    const defaults = {
+      'default-table': ['table_on_open', (field) => field.value === 'table'],
+      'default-freeze': ['freeze_first_column', (field) => field.checked],
+      'default-font': ['file_font', (field) => field.value],
+      'default-size': ['file_font_size', (field) => Math.round(Number(field.value))],
+      'default-walkthrough': ['show_walkthrough', (field) => field.checked],
+    };
+    for (const [id, [name, read]] of Object.entries(defaults)) {
+      $(id).addEventListener('change', () => saveDefault(name, read($(id))));
+    }
     // a change in the two tabs that need Save keeps the buttons on every tab
     const changed = (event) => { if (event.target.closest('#settings-pane-model, #settings-pane-privacy')) settingsState.dirty = true; };
     $('settings').addEventListener('input', changed);
@@ -5891,6 +5932,7 @@ import { createViewer } from './viewer.js';
     // the choices that survive a restart are kept by Python: the web view forgets its own storage
     const saved = await call('preferences');
     if (!saved.error) Object.assign(state.preferences, saved.preferences);
+    state.table = state.preferences.table_on_open;
     const widths = await call('column_widths');
     if (!widths.error) state.widths = widths.widths;
 

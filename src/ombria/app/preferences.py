@@ -13,13 +13,18 @@ from ombria.config.files import CONFIG_DIR, write_private_file
 PREFERENCES_PATH = CONFIG_DIR / "preferences.json"
 
 # the choices the window may save, with their value until the user changes them
-DEFAULTS: dict[str, bool | int | str] = {"show_walkthrough": True, "file_font": "system", "file_font_size": 13}
+DEFAULTS: dict[str, bool | int | str] = {
+    "show_walkthrough": True, "file_font": "system", "file_font_size": 13,
+    "table_on_open": True, "freeze_first_column": False,
+}
 
 # the values each choice may have; the window has the same fonts and the same limits
 ALLOWED: dict[str, Collection[bool | int | str]] = {
     "show_walkthrough": (True, False),
     "file_font": ("system", "menlo", "monaco", "courier", "sans", "serif"),
     "file_font_size": range(9, 33),
+    "table_on_open": (True, False),
+    "freeze_first_column": (True, False),
 }
 
 
