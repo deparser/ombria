@@ -356,6 +356,8 @@ import { createViewer } from './viewer.js';
     children.push(twistie, h('span', { class: 'icon', 'aria-hidden': 'true' }, [icon(iconName(node, open), 16)]));
     children.push(h('span', { class: 'name', text: node.name }));
 
+    const folder = node.is_dir ? node.path : node.path.split('/').slice(0, -1).join('/');
+
     // a file shows its level, a folder only the mark of its own rule or its lock
     const attrs = {
       class: `row${selection().includes(node) ? ' selected' : ''}`, role: 'treeitem', 'aria-level': String(depth + 1),
@@ -369,7 +371,18 @@ import { createViewer } from './viewer.js';
           else pickNode(node, depth, node.is_dir || !clickedTwice(`row:${node.path}`));
         },
         contextmenu: (event) => rowMenu(event, node, depth),
+        dragstart: (event) => {
+          // a marked group is dragged together, any other row alone
+          draggedNodes = selection().includes(node) ? selection() : [node];
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData(TREE_DRAG_TYPE, node.path);
+        },
+        // a file stands for the folder that holds it
+        dragover: (event) => dropOnTree(event, folder),
+        dragleave: (event) => event.currentTarget.classList.remove('drop-into'),
+        drop: (event) => dropOnTree(event, folder),
       },
+      draggable: 'true',
     };
     if (node.is_dir) attrs['aria-expanded'] = String(open);
     if (!node.is_dir) {
@@ -529,6 +542,71 @@ import { createViewer } from './viewer.js';
     state.selected = result.path;
     renderTree();
     renderLevelSetter();
+  }
+
+  /**
+   * Move entries into a folder, asking again for the ones that would become more open to the model.
+   * @param {Object[]} nodes the entries
+   * @param {string} folder the destination, empty for the project folder
+   */
+  async function moveEntries(nodes, folder) {
+    // an entry inside another one of the group moves with it, and one already there stays
+    const paths = nodes.map((node) => node.path);
+    const moving = nodes.filter((node) => !paths.some((path) => node.path.startsWith(`${path}/`))
+      && node.path.split('/').slice(0, -1).join('/') !== folder);
+    let moved = null;
+    for (const node of moving) {
+      let result = await call('move_entry', node.path, folder);
+      if (result.opens) {
+        const sure = await askDialog(`Move ${node.name}?`, {
+          text: `There, ${result.opens === 1 ? '1 item' : `${result.opens} items`} would be more open than now: the model would see more, or could change it. A level or a protection set on a parent folder does not follow.`,
+          ok: 'Move anyway', danger: true,
+        });
+        if (!sure) continue;
+        result = await call('move_entry', node.path, folder, true);
+      }
+      if (failed(result)) break;
+      moved = result.path;
+
+      // an open tab of the old path is closed; the file can be opened again from the tree
+      for (const tab of state.tabs.filter((item) => item.path === node.path || item.path.startsWith(`${node.path}/`))) closeTab(tab.path);
+    }
+    if (!moved) return;
+    if (folder) state.expanded.set(folder, true);
+    state.marked.clear();
+    await loadTree();
+    state.selected = moved;
+    renderTree();
+    renderLevelSetter();
+  }
+
+  /**
+   * Ask for the destination folder of the entries and move them there.
+   * @param {Object[]} nodes the entries
+   */
+  async function moveDialog(nodes) {
+    // start from the folder of the first entry, so only the difference has to be typed
+    const current = nodes[0].path.split('/').slice(0, -1).join('/');
+    const title = nodes.length > 1 ? `Move ${nodes.length} items to folder` : `Move ${nodes[0].name} to folder`;
+    const folder = await askDialog(title, { value: current || '.', ok: 'Move', text: 'A folder of the project; “.” is the project folder itself.' });
+    if (!folder) return;
+    const clean = folder.replace(/^\/+|\/+$/g, '');
+    await moveEntries(nodes, clean === '.' ? '' : clean);
+  }
+
+  /**
+   * Let a row, or the empty part of the tree, take the dragged entries.
+   * @param {DragEvent} event the dragover or the drop
+   * @param {string} folder the folder the entries would go into
+   */
+  function dropOnTree(event, folder) {
+    // only rows of this tree, not tabs or files from outside
+    if (!event.dataTransfer.types.includes(TREE_DRAG_TYPE)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const row = event.currentTarget;
+    row.classList.toggle('drop-into', event.type === 'dragover');
+    if (event.type === 'drop') moveEntries(draggedNodes, folder);
   }
 
   /**
@@ -927,6 +1005,7 @@ import { createViewer } from './viewer.js';
     const nodes = selection();
     if (nodes.length > 1) {
       items.push(entry('Copy paths', () => navigator.clipboard && navigator.clipboard.writeText(nodes.map((item) => item.path).join('\n'))));
+      items.push(entry('Move to…', () => moveDialog(nodes)));
       items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
     } else {
       items.push(entry(node.is_dir ? 'Expand or collapse' : 'Open', () => pickNode(node, depth)));
@@ -937,6 +1016,7 @@ import { createViewer } from './viewer.js';
       items.push(entry('New file…', () => createEntry(node, false)));
       items.push(entry('New folder…', () => createEntry(node, true)));
       items.push(entry('Rename…', () => renameEntry(node)));
+      items.push(entry('Move to…', () => moveDialog([node])));
       items.push(entry('Move to Trash…', () => trashEntry(node)));
       items.push(h('div', { class: 'ctx-sep', role: 'separator' }));
 
@@ -1213,6 +1293,9 @@ import { createViewer } from './viewer.js';
   // `file:<path>`, or a view, keyed by its id. A tab is in one group at a time, so it is never shown twice.
   const FILE_KEY = 'file:';
   const TAB_DRAG_TYPE = 'application/x-ombria-tab';
+  // the rows of the tree travel under their own type, so no editor or group takes them
+  const TREE_DRAG_TYPE = 'application/x-ombria-entry';
+  let draggedNodes = [];
   const DROP_ZONES = ['left', 'right', 'top', 'bottom', 'center'];
   const SAVED_VIEWS = ['chat', 'terminal', 'runs'];
   const WORKBENCH_KEY = 'ombria.workbench';
@@ -4029,7 +4112,7 @@ import { createViewer } from './viewer.js';
    * @returns {HTMLElement} the button
    */
   function undoButton(change) {
-    const button = h('button', { class: 'link-btn undo-btn', type: 'button', text: 'Undo', title: 'Put the file back as it was before this change' });
+    const button = h('button', { class: 'link-btn undo-btn', type: 'button', text: 'Undo', title: 'Put things back as they were before this change' });
     button.addEventListener('click', async () => {
       const result = await call('undo_change', change);
       if (failed(result)) return;
@@ -4079,6 +4162,7 @@ import { createViewer } from './viewer.js';
     const titles = {
       tool: 'Run your tool, with internet?',
       run: event.path === 'python' ? 'Run this Python script?' : 'Run this command?',
+      trash: `Move ${event.path} to the Trash?`,
       git: event.path === 'pull' ? 'Pull from the remote?' : 'Commit these changes?',
     };
     const note = h('span', { class: 'note', text: own?.note || notes[event.action] || 'Real values go to disk, not to the model.' });
@@ -4100,7 +4184,7 @@ import { createViewer } from './viewer.js';
       if (result.error) expire();
       refreshAuto();
     };
-    const group = isTool ? null : own ? own.group : event.action === 'run' ? 'code' : event.action === 'git' ? 'git actions' : 'file changes';
+    const group = isTool ? null : own ? own.group : event.action === 'run' ? 'code' : event.action === 'git' ? 'git actions' : event.action === 'trash' ? 'deletions' : 'file changes';
     foot.append(
       h('button', { class: 'primary-btn', type: 'button', text: own?.yes || 'Allow', on: { click: () => answer(true) } }),
       ...(event.can_remember ? [h('button', { class: 'ghost-btn', type: 'button', text: `Always allow ${event.path}`, on: { click: () => answer(true, true) } })] : []),
@@ -5803,6 +5887,9 @@ import { createViewer } from './viewer.js';
     $('tool-more').addEventListener('click', () => openSettings('tools'));
 
     $('tree').addEventListener('keydown', treeKey);
+    // a drop below the rows moves to the project folder
+    for (const type of ['dragover', 'drop']) $('tree').addEventListener(type, (event) => dropOnTree(event, ''));
+    $('tree').addEventListener('dragleave', (event) => $('tree').classList.remove('drop-into'));
 
     // the first chat is the panel of the page; the terminal panel holds every terminal
     $('view-chat').append(makeChatPane('chat').pane);

@@ -2,6 +2,7 @@
 
 import ast
 import os
+import shutil
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -80,6 +81,25 @@ def _default_api_key_path(env: Mapping[str, str]) -> Path | None:
     if env.get(API_KEY_PATH_ENV):
         return Path(env[API_KEY_PATH_ENV]).expanduser()
     return None
+
+
+def move_to_trash(entry: Path) -> Path:
+    """
+    Move a file or a folder to the Trash of the user, so it can still be recovered.
+
+    :param entry: the file or folder
+    :return: where it is now
+    """
+    # moved, never removed; a name already in the Trash gets a number, so nothing there is replaced
+    trash = Path.home() / ".Trash"
+    trash.mkdir(exist_ok=True)
+    target = trash / entry.name
+    counter = 1
+    while target.exists() or target.is_symlink():
+        target = trash / f"{entry.stem} {counter}{entry.suffix}"
+        counter += 1
+    shutil.move(str(entry), str(target))
+    return target
 
 
 def private_paths(env: Mapping[str, str] | None = None) -> list[Path]:

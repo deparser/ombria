@@ -10,9 +10,9 @@ import functools
 import hashlib
 import itertools
 import logging
+import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +77,7 @@ from ombria.core.config import (
     KEYS_DIR,
     key_path,
     migrate_legacy_key,
+    move_to_trash,
     remove_api_key,
     save_api_key,
 )
@@ -121,6 +122,7 @@ from ombria.core.policy import (
     classify_tree,
     folder_rule_level,
     load_rules,
+    moved_rules,
     rename_path_levels,
     resolve_in_root,
     set_path_level,
@@ -152,7 +154,7 @@ TOOL_GROUP = "your tools"
 PERMISSION_MODES = {
     "ask": frozenset(),
     "edits": frozenset({"file changes"}),
-    "auto": frozenset({"file changes", "code", "git actions"}),
+    "auto": frozenset({"file changes", "deletions", "code", "git actions"}),
     "readonly": frozenset(),
 }
 
@@ -163,6 +165,8 @@ AUTO_GROUPS = {
     "edit": "file changes",
     "move": "file changes",
     "copy": "file changes",
+    # apart from the other changes: allowing edits does not allow deleting
+    "trash": "deletions",
     "git": "git actions",
     # in no mode: these leave the sandbox, so each command is asked until the user stops the question for it
     "tool": TOOL_GROUP,
@@ -207,6 +211,8 @@ SUMMARY_KEYS = {
     "grep": "pattern",
     "write": "path",
     "edit": "path",
+    "move": "source",
+    "copy": "source",
     "bash": "command",
     "python": "script",
 }
@@ -317,6 +323,7 @@ class ObservedToolBox(ToolBox):
         self.checkpoints = checkpoints
         self.before_change = checkpoints.save if checkpoints is not None else None
         self.keep_copies = checkpoints.record if checkpoints is not None else None
+        self.keep_moves = checkpoints.record_moves if checkpoints is not None else None
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         """
@@ -425,6 +432,12 @@ class RunObserver:
         # a tool of the user is told apart by its command line, such as "add --day ..."
         if not raw and isinstance(arguments.get("args"), list):
             raw = " ".join(str(item) for item in arguments["args"])
+        # several files at once are told by their old paths
+        for key in ("moves", "paths"):
+            if not raw and isinstance(arguments.get(key), list):
+                raw = " ".join(
+                    str(item.get("source", "") if isinstance(item, dict) else item) for item in arguments[key]
+                )
         first_line = (raw.strip().splitlines() or [""])[0]
         summary = self._mask(first_line)[:MAX_SUMMARY_CHARS]
         run = {"id": next(self._counter), "kind": name, "cmd": summary, "status": "running", "note": ""}
@@ -1198,6 +1211,70 @@ class AppApi:
         return {"path": new}
 
     @_guarded
+    def move_entry(self, path: str, folder: str, confirmed: bool = False) -> dict[str, Any]:
+        """
+        Move a file or a folder into another folder of the project, keeping the levels chosen by hand.
+
+        A level or a protection that comes from a parent folder does not follow. When the move would make a file more
+        visible to the model, or end its protection, nothing is moved until the user confirms.
+
+        :param path: the entry, relative to the working folder
+        :param folder: the folder it goes into, relative to the working folder; empty for the project folder
+        :param confirmed: true when the user accepted that files become more open
+        :return: ``{"path": ...}`` of the moved entry, or ``{"opens": n}`` with how many entries would be more open
+        :raises ValueError: if the entry cannot go there
+        """
+        # the entry itself, not what a link points to, and a folder that exists inside the project
+        source = resolve_in_root(self._root, path)
+        parent = resolve_in_root(self._root, folder or ".")
+        if source == self._root:
+            raise ValueError("the project folder cannot be moved")
+        if (self._root / path).is_symlink():
+            raise ValueError("links cannot be moved from here")
+        if not parent.is_dir():
+            raise ValueError(f"not a folder: {folder}")
+        if parent.is_relative_to(source):
+            raise ValueError("a folder cannot be moved into itself")
+        target = parent / source.name
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"already exists: {target.relative_to(self._root).as_posix()}")
+
+        # count what the model would see more of at the new place, before anything moves
+        old = source.relative_to(self._root).as_posix()
+        new = target.relative_to(self._root).as_posix()
+        if not confirmed:
+            opened = self._opened_by_move(source, old, new)
+            if opened:
+                return {"opens": opened}
+
+        # move it and let the levels set by hand follow
+        source.rename(target)
+        if rename_path_levels(self._root, old, new):
+            self._apply_rules(load_rules(self._root))
+        return {"path": new}
+
+    def _opened_by_move(self, source: Path, old: str, new: str) -> int:
+        """
+        Count the entries that a move would make more open: a higher level, or no more protection.
+
+        :param source: the entry to move
+        :param old: its path, relative to the working folder
+        :param new: the path it would get
+        :return: how many of the entry and of what is inside it would be more open
+        """
+        # compare every path before and after, by name only
+        after = moved_rules(self._rules, old, new)
+        inside = [Path(folder) / name for folder, folders, names in os.walk(source) for name in folders + names]
+        opened = 0
+        for item in [source, *inside]:
+            before = item.relative_to(self._root).as_posix()
+            moved = new + before[len(old) :]
+            more_visible = after.classify_path(moved).level > self._rules.classify_path(before).level
+            unprotected = self._rules.is_protected(before) and not after.is_protected(moved)
+            opened += more_visible or unprotected
+        return opened
+
+    @_guarded
     def delete_entry(self, path: str) -> dict[str, Any]:
         """
         Move a file or a folder to the Trash, so it can still be recovered.
@@ -1210,14 +1287,7 @@ class AppApi:
         entry = resolve_in_root(self._root, path)
         if entry == self._root:
             raise ValueError("the project folder cannot be deleted")
-        trash = Path.home() / ".Trash"
-        trash.mkdir(exist_ok=True)
-        target = trash / entry.name
-        counter = 1
-        while target.exists():
-            target = trash / f"{entry.stem} {counter}{entry.suffix}"
-            counter += 1
-        shutil.move(str(entry), str(target))
+        move_to_trash(entry)
         return {"ok": True}
 
     def report_page_error(self, message: str, where: str) -> dict[str, Any]:
@@ -3068,7 +3138,7 @@ class AppApi:
         """
         Ask the user, through the window, to allow a change or a command. The agent thread waits for the answer.
 
-        :param action: ``create``, ``overwrite``, ``edit``, ``move``, ``copy``, ``run``, ``output``, ``tool``,
+        :param action: ``create``, ``overwrite``, ``edit``, ``move``, ``copy``, ``trash``, ``run``, ``output``, ``tool``,
             ``git``, ``continue`` or ``unmasked``
         :param path: the file, or the tool that runs the code
         :param preview: a diff or the code, in clear text, for the user only

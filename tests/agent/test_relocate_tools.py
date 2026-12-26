@@ -1,5 +1,7 @@
 """Tests for the ``move`` and ``copy`` tools."""
 
+import pytest
+
 from ombria.agent.tools import ToolBox
 from ombria.policy.rules import load_rules
 
@@ -50,7 +52,7 @@ def test_a_denied_change_moves_nothing(tmp_path):
     assert (tmp_path / "a.txt").exists() and not (tmp_path / "b.txt").exists()
 
 
-def test_nothing_is_overwritten_and_only_files_move(tmp_path):
+def test_nothing_is_overwritten_and_links_do_not_move(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")
     (tmp_path / "folder").mkdir()
@@ -58,7 +60,6 @@ def test_nothing_is_overwritten_and_only_files_move(tmp_path):
     box = make_box(tmp_path)
     assert box.execute("move", {"source": "a.txt", "destination": "b.txt"}) == "error: already exists: b.txt"
     assert box.execute("move", {"source": "a.txt", "destination": "folder"}) == "error: already exists: folder"
-    assert box.execute("move", {"source": "folder", "destination": "other"}) == "error: not a file: folder"
     assert (
         box.execute("move", {"source": "link.txt", "destination": "c.txt"}) == "error: links are not followed: link.txt"
     )
@@ -129,3 +130,75 @@ def test_a_protected_file_cannot_be_moved_or_overwritten_by_a_move_or_a_copy(tmp
     assert box.execute("copy", {"source": "scripts/tool.py", "destination": "backup/tool.py"}) == (
         "copied scripts/tool.py to backup/tool.py"
     )
+
+
+def test_a_folder_moves_and_copies_with_everything_in_it(tmp_path):
+    (tmp_path / "inbox/trip").mkdir(parents=True)
+    (tmp_path / "inbox/trip/a.txt").write_text("a")
+    box = make_box(tmp_path)
+    assert box.execute("copy", {"source": "inbox", "destination": "backup"}) == "copied inbox to backup"
+    assert box.execute("move", {"source": "inbox", "destination": "archive/inbox"}) == "moved inbox to archive/inbox"
+    assert (tmp_path / "backup/trip/a.txt").exists() and (tmp_path / "archive/inbox/trip/a.txt").exists()
+    assert not (tmp_path / "inbox").exists()
+    assert "1 files" in box.asked[0][2]
+
+
+@pytest.mark.parametrize("inside", [".env", "link"])
+def test_a_folder_with_a_hidden_file_or_a_link_stays(tmp_path, inside):
+    (tmp_path / "folder").mkdir()
+    if inside == "link":
+        (tmp_path / "folder/link").symlink_to(tmp_path)
+    else:
+        (tmp_path / "folder" / inside).write_text("TOKEN=abc\n")
+    box = make_box(tmp_path)
+    result = box.execute("move", {"source": "folder", "destination": "other"})
+    assert result.startswith("error: this folder cannot be moved") and inside not in result
+    assert (tmp_path / "folder").exists() and box.asked == []
+
+
+def test_a_folder_cannot_become_more_open_or_go_inside_itself(tmp_path):
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private/a.txt").write_text("a")
+    box = make_box(tmp_path, config='[paths]\nlevel2 = ["private/**"]\n')
+    assert "more open" in box.execute("move", {"source": "private", "destination": "public"})
+    assert "inside itself" in box.execute("move", {"source": "private", "destination": "private/deeper"})
+    assert (tmp_path / "private/a.txt").exists() and box.asked == []
+
+
+def test_several_files_move_with_one_question_or_not_at_all(tmp_path):
+    for name in ("a.txt", "b.txt", "taken.txt"):
+        (tmp_path / name).write_text(name)
+    box = make_box(tmp_path)
+
+    # one bad entry stops them all, before the user is asked
+    moves = [{"source": "a.txt", "destination": "old/a.txt"}, {"source": "b.txt", "destination": "taken.txt"}]
+    assert box.execute("move", {"moves": moves}).startswith("error: already exists")
+    twice = [{"source": "a.txt", "destination": "x.txt"}, {"source": "b.txt", "destination": "x.txt"}]
+    assert "twice" in box.execute("move", {"moves": twice})
+    assert (tmp_path / "a.txt").exists() and box.asked == []
+
+    # a good list asks once
+    moves[1]["destination"] = "old/b.txt"
+    assert box.execute("move", {"moves": moves}) == "moved a.txt to old/a.txt\nmoved b.txt to old/b.txt"
+    assert [(action, label) for action, label, _ in box.asked] == [("move", "2 items")]
+
+
+def test_the_trash_takes_files_and_folders_after_one_question(tmp_path, monkeypatch):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+    (tmp_path / "home").mkdir()
+    project = tmp_path / "project"
+    (project / "old").mkdir(parents=True)
+    (project / "old/a.txt").write_text("a")
+    (project / "b.txt").write_text("b")
+    (project / "secrets").mkdir()
+    (project / "secrets/.env").write_text("TOKEN=abc\n")
+    box = make_box(project)
+
+    # a hidden file, also inside a folder, is never thrown away
+    assert box.execute("trash", {"paths": ["b.txt", "secrets"]}).startswith("error:")
+    assert box.execute("trash", {"paths": "b.txt"}).startswith("error:")
+    assert (project / "b.txt").exists() and box.asked == []
+
+    assert box.execute("trash", {"paths": ["old", "b.txt"]}) == "moved to the Trash: old, b.txt"
+    assert (tmp_path / "home/.Trash/old/a.txt").exists() and not (project / "b.txt").exists()
+    assert len(box.asked) == 1

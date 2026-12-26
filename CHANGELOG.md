@@ -3,6 +3,11 @@
 ## Unreleased
 
 - File tree: the lines of the folders are always visible, and brighter under the pointer.
+- Move files and folders in the project tree: drag them onto a folder, or use “Move to…”. The levels set by hand
+  follow, and you are asked first if something would become more open to the model.
+- The `move` and `copy` tools work on whole folders too, and take several at once with one confirmation.
+- A `trash` tool moves files and folders to the Trash; it asks also when edits are allowed. Moves, copies and deletions
+  of the model can be undone.
 - Masking: a place such as "Trevo d'Orsa" is taken whole when only its last word is found, and a city written in
   lowercase is masked when the model is sure of it.
 - Table view: drag the edge of a column to resize it, double click the edge to fit it to its content, or reset all the

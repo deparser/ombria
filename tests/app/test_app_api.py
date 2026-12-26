@@ -401,6 +401,27 @@ def test_file_operations_create_rename_and_trash(workdir, analyzer, tmp_path, mo
     assert "error" in api.delete_entry(".")
 
 
+def test_moving_keeps_levels_and_asks_before_anything_becomes_more_open(workdir, analyzer):
+    api, _ = make_api(workdir, analyzer)
+    (workdir / "archive").mkdir()
+
+    # a level chosen for a folder follows it
+    api.set_level("notes", 2)
+    assert api.move_entry("notes", "archive") == {"path": "archive/notes"}
+    assert api._rules.classify_path("archive/notes/meeting.md").level == 2
+
+    # a file taken out of that folder would lose the level: nothing moves until the user accepts
+    assert api.move_entry("archive/notes/meeting.md", "") == {"opens": 1}
+    assert (workdir / "archive/notes/meeting.md").exists()
+    assert api.move_entry("archive/notes/meeting.md", "", True) == {"path": "meeting.md"}
+
+    # a folder cannot go into itself, and nothing is replaced or taken outside
+    assert "error" in api.move_entry("archive", "archive/notes")
+    (workdir / "archive/run.py").write_text("")
+    assert "error" in api.move_entry("run.py", "archive")
+    assert "error" in api.move_entry("run.py", "..")
+
+
 def test_credentials_file_cannot_change_level(workdir, analyzer):
     api, _ = make_api(workdir, analyzer)
     assert "error" in api.set_level(".env", 4)
@@ -1081,6 +1102,28 @@ def test_a_change_of_the_model_can_be_undone_unless_the_file_changed_again(workd
     assert api.undo_change(changes[0]) == {"path": "new.txt"}
     assert not (workdir / "new.txt").exists()
     assert "error" in api.undo_change(changes[0])
+
+
+def test_moves_copies_and_trash_of_the_model_can_be_undone(workdir, analyzer, tmp_path_factory, monkeypatch):
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    answers = [
+        [tool_call("copy", {"source": "notes", "destination": "backup"}, "c1")],
+        [tool_call("move", {"source": "run.py", "destination": "scripts/run.py"}, "c2")],
+        [tool_call("trash", {"paths": ["notes"]}, "c3")],
+        "Done.",
+    ]
+    api, _ = make_api(workdir, analyzer, answers)
+    api.permission("auto")
+    events = run_one_write(api, None)
+    changes = [event["change"] for event in events if event["type"] == "tool_end" and event.get("change")]
+    assert len(changes) == 3 and not (workdir / "notes").exists()
+
+    # the last first: from the Trash, back to the old name, and the copy goes to the Trash
+    for change in reversed(changes):
+        assert "error" not in api.undo_change(change)
+    assert (workdir / "notes/meeting.md").exists() and (workdir / "run.py").exists()
+    assert not (workdir / "backup").exists() and (home / ".Trash/backup/meeting.md").exists()
 
 
 def test_undo_refuses_when_the_file_changed_after_the_model(workdir, analyzer):

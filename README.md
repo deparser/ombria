@@ -111,7 +111,7 @@ not OpenAI-compatible are not supported yet.
   another answer to the same message. A message that was already replaced by a summary cannot be changed.
 - **What the model may do without asking** is the menu next to Send. *Ask before changes*: every change to a file,
   every script and git pull or commit asks first. *Auto-edit files*: `write`
-  and `edit` run without asking, the rest still asks. *Auto-allow all*: files, scripts and git run
+  and `edit`, `move` and `copy` run without asking, the rest, `trash` included, still asks. *Auto-allow all*: files, deletions, scripts and git run
   without asking, but not your tools with internet. *Read-only*: nothing that changes a file or runs code. The choice lasts for the session. In every
   mode, when a script can read level 3 files, its output is shown to you before it goes to the model; you can allow it
   for the session.
@@ -177,8 +177,12 @@ The tools follow the level:
 - **Levels 3 and 4:** `read`, `grep`, `write` and `edit` work as usual, and everything that leaves the computer goes
   through the masker. File and folder names stay as they are, so the model can work with them: a name that should
   not leave the computer belongs to a level 1 file or folder, which the model never sees.
-- **`move` and `copy`** work on one file of any format, after you confirm. They refuse a level 1 file, and a destination
-  that is more open than the file: a name or a folder can never make a file more visible to the model.
+- **`move` and `copy`** work on a file of any format or on a whole folder, after you confirm. They refuse level 1 files
+  (and a folder that holds one or a link), and a destination
+  that is more open than the source: a name or a folder can never make a file more visible to the model. Several can be
+  asked at once, with one confirmation.
+- **`trash`** moves files and folders to the Trash, after you confirm, also when edits are allowed. It refuses level 1
+  and protected files. Moves, copies and deletions of the model have an Undo, like its edits.
 - **`git`**, in a folder that is a repository: `status`, `log`, `diff` and `fetch`, and, after you confirm, `pull` (only
   when no merge is needed) and `commit`. Level 1 files are never named and never committed, a level 2 file is named but
   its lines are not shown, and `log` shows no author and no file names. There is no push, no branch and no reset, and
@@ -389,7 +393,7 @@ time.
 ### Protected paths
 
 A path can be readable by the model and still closed to its changes. List it in a `[protected]` table: `write`, `edit`,
-`move` and `copy` refuse it, and the code that `bash` and `python` run cannot write, rename or delete it in the
+`move`, `copy` and `trash` refuse it, and the code that `bash` and `python` run cannot write, rename or delete it in the
 sandbox, nor rename the folders above it. The path keeps its level, so the model still reads it as the level says. The globs are anchored at the project
 folder, like those of `[paths]`, and a folder covers what is inside it.
 
@@ -412,7 +416,7 @@ tool; if the model runs one as code, it stays in the sandbox. See [docs/tools.md
 ## Security
 
 The model never runs anything. It only writes requests for tools (`ls`, `read`, `grep`, `write`, `edit`, `move`, `copy`,
-`git`, `bash`, `python`, skills and your own tools), and this program decides and executes them. So everything the model
+`trash`, `git`, `bash`, `python`, skills and your own tools), and this program decides and executes them. So everything the model
 reads goes through the masker.
 
 Code runs in a macOS sandbox (Seatbelt, enforced by the kernel): no network and no DNS, writes only in the project, no
@@ -437,8 +441,8 @@ received from someone could use this, so the git panel lists what the repository
 When a model that finds names is missing, nothing is sent until you accept it for that chat (on the command line, with
 `--allow-missing-models`).
 
-Changes made with `write` and `edit`, and the changes of scripts to structure-only files, can be undone while the window
-is open: the copies are kept in memory. A script can also change or delete the other files of the project, and those
+Changes made with `write`, `edit`, `move`, `copy` and `trash`, and the changes of scripts to structure-only files, can be undone while the window
+is open: what is needed to undo them is kept in memory. A script can also change or delete the other files of the project, and those
 changes cannot be undone. You choose how much the model may do without asking: ask, edits, auto or read-only.
 The Flow window draws where your data goes: what stays on the computer, what runs in the sandbox, what leaves and how.
 

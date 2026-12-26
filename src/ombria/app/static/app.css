@@ -93,6 +93,7 @@ html, body { height: 100%; }
 .row .twistie.open { transform: rotate(90deg); }
 .row .icon { flex: 0 0 var(--icon); height: var(--icon); margin: 0 var(--space-xs) 0 var(--space-3xs); display: flex; }
 .row .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row.drop-into, #tree.drop-into { background: var(--bg-selected); }
 .tree-more { padding: var(--space-2xs) var(--space-md); font-size: var(--fs-meta); color: var(--text-dim); }
 
 /* the level badge of a file: its number in its color */

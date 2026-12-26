@@ -4,9 +4,12 @@ Copies of the files the model changed, kept in memory, so that the user can undo
 Nothing is written to disk: the copies hold real values, so they live only as long as the window.
 """
 
+import shutil
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from ombria.core.config import move_to_trash
 
 # the oldest changes are forgotten after this many, so memory stays small
 MAX_CHANGES = 50
@@ -25,12 +28,15 @@ class Change:
         file did not exist
     :ivar after: the bytes of each file after the change, set once the tool has finished
     :ivar undone: whether it was undone
+    :ivar moves: the files and folders that changed place, as ``(where it was, where it is)``; where it was is None
+        for a copy, which did not exist
     """
 
     id: int
     before: dict[str, bytes | None]
     after: dict[str, bytes | None] = field(default_factory=dict)
     undone: bool = False
+    moves: list[tuple[Path | None, Path]] = field(default_factory=list)
 
 
 class Checkpoints:
@@ -84,6 +90,18 @@ class Checkpoints:
                 del self._changes[old]
         return change.id
 
+    def record_moves(self, moves: list[tuple[Path | None, Path]]) -> int:
+        """
+        Remember files and folders that were moved, copied or put in the Trash. Nothing of them is kept in memory.
+
+        :param moves: ``(where it was, where it is)`` for each one, absolute paths; None first for a copy
+        :return: the number of the change
+        """
+        # an empty change of bytes, with the places to go back to
+        change_id = self.record({})
+        self._changes[change_id].moves = list(moves)
+        return change_id
+
     def seal(self, change_id: int) -> None:
         """
         Record what the files look like after the change, so an undo can tell if they changed again.
@@ -126,6 +144,21 @@ class Checkpoints:
                 if self._current(path) != change.after.get(path):
                     raise ValueError(f"{path} changed after this edit: undo the later change first")
 
+            # nothing is replaced: every place to go back to must be free, and what moved must still be there
+            for origin, current in change.moves:
+                if not current.exists():
+                    raise ValueError(f"{self._label(current)} is not there any more: undo the later change first")
+                if origin is not None and origin.exists():
+                    raise ValueError(f"already exists: {self._label(origin)}")
+
+            # move back, last first; a copy goes to the Trash, so later work in it is not lost
+            for origin, current in reversed(change.moves):
+                if origin is None:
+                    move_to_trash(current)
+                else:
+                    origin.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(current, origin)
+
             # restore the old bytes, or remove the files the model created
             for path, data in change.before.items():
                 file = self.root / path
@@ -134,7 +167,17 @@ class Checkpoints:
                 else:
                     file.write_bytes(data)
             change.undone = True
-        return ", ".join(change.before)
+        return ", ".join([*change.before, *(self._label(origin or current) for origin, current in change.moves)])
+
+    def _label(self, file: Path) -> str:
+        """
+        Name a path for the user.
+
+        :param file: an absolute path
+        :return: relative to the working folder when it is inside it, else the whole path
+        """
+        # the Trash is outside the folder
+        return file.relative_to(self.root).as_posix() if file.is_relative_to(self.root) else str(file)
 
     def _current(self, path: str) -> bytes | None:
         """

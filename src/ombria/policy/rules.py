@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from glob import escape as glob_escape
 from pathlib import Path, PurePosixPath
@@ -153,6 +153,9 @@ class PathClassification:
     level: Level
     source: str
     rule: str | None = None
+
+# the position of the project file among the layers ``load_rules`` reads, after the user file
+PROJECT_LAYER = 1
 
 
 @dataclass(frozen=True)
@@ -704,6 +707,26 @@ def rename_path_levels(workdir: Path, old: str, new: str) -> int:
     if changed:
         _write_path_lists(config_path, layer, keys)
     return changed
+
+
+def moved_rules(rules: Rules, old: str, new: str) -> Rules:
+    """
+    Return the rules as they would be after ``rename_path_levels``, without writing anything.
+
+    :param rules: the resolved rules, as ``load_rules`` returns them
+    :param old: the old path, relative to the working folder
+    :param new: the new path, relative to the working folder
+    :return: the rules with the levels of the project file following the path
+    """
+    # only the globs of the project file follow: the ones of the user file are not rewritten
+    old_glob, new_glob = glob_escape(Path(old).as_posix()), glob_escape(Path(new).as_posix())
+    moved = tuple(
+        replace(rule, glob=new_glob + rule.glob[len(old_glob) :])
+        if rule.layer == PROJECT_LAYER and f"{rule.glob.lower()}/".startswith(f"{old_glob.lower()}/")
+        else rule
+        for rule in rules.path_rules
+    )
+    return replace(rules, path_rules=moved)
 
 
 def _write_path_lists(config_path: Path, layer: Mapping[str, Any], keys: dict[str, list[str]]) -> None:

@@ -4,6 +4,7 @@ import csv
 import difflib
 import functools
 import io
+import itertools
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ from ombria.agent.scripts import (
     tool_names,
 )
 from ombria.agent.skills import Skill, find_skills
-from ombria.config.files import private_paths
+from ombria.config.files import move_to_trash, private_paths
 from ombria.execution.git import STATE_NAMES, Git
 from ombria.execution.sandbox import (
     SandboxResult,
@@ -84,6 +85,13 @@ DEFAULT_GIT_LOG = 10
 
 # how a ``move`` or ``copy`` is told after it is done
 RELOCATE_DONE = {"move": "moved", "copy": "copied"}
+
+# one entry of a move or a copy of several files at once
+RELOCATION_ITEM = {
+    "type": "object",
+    "properties": {"source": {"type": "string"}, "destination": {"type": "string"}},
+    "required": ["source", "destination"],
+}
 
 # What the user is asked to confirm: the action, the path inside the root and a clear text preview of the change.
 Confirm = Callable[[str, str, str], bool]
@@ -307,6 +315,7 @@ def _schema(
     properties: dict[str, str],
     required: list[str],
     flags: dict[str, str] | None = None,
+    arrays: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """
     Build the description of one tool in the OpenAI-compatible ``tools`` format.
@@ -316,11 +325,14 @@ def _schema(
     :param properties: the string arguments of the tool, from name to description
     :param required: the names of the arguments that must be given
     :param flags: the true or false arguments of the tool, from name to description
+    :param arrays: the list arguments of the tool, from name to description and schema of one item
     :return: the tool definition
     """
     # describe every argument as a string, the flags as booleans, and wrap everything in the function format
     arguments = {key: {"type": "string", "description": text} for key, text in properties.items()}
     arguments |= {key: {"type": "boolean", "description": text} for key, text in (flags or {}).items()}
+    for key, (text, item) in (arrays or {}).items():
+        arguments[key] = {"type": "array", "description": text, "items": item}
     parameters = {"type": "object", "properties": arguments, "required": required}
     return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
 
@@ -416,6 +428,8 @@ class ToolBox:
         saved copy, or None
     :ivar keep_copies: called with the copies of the data files a command changed, so the user can undo; returns the
         number of the change, or None
+    :ivar keep_moves: called with what was moved, copied or put in the Trash, so the user can undo; returns the number of
+        the change
     :ivar last_change: the number of the copy saved by the last change of the model
     :ivar cancel: set to stop a running command at once, or None
     """
@@ -454,6 +468,7 @@ class ToolBox:
         self.last_secrets_only = False
         self.before_change: Callable[[Path], int | None] | None = None
         self.keep_copies: Callable[[dict[Path, bytes | None]], int | None] | None = None
+        self.keep_moves: Callable[[list[tuple[Path | None, Path]]], int | None] | None = None
         self.last_change: int | None = None
         self.cancel: threading.Event | None = None
         self._extracted: dict[Path, tuple[int, ExtractedDocument]] = {}
@@ -504,6 +519,7 @@ class ToolBox:
                     "edit": self.edit,
                     "move": self.move,
                     "copy": self.copy,
+                    "trash": self.trash,
                     "bash": self.bash,
                     "python": self.python,
                 }
@@ -523,17 +539,29 @@ class ToolBox:
                 ),
                 _schema(
                     "move",
-                    "Move or rename one file, of any format, to a new path. The destination must not exist. The "
-                    "level of the destination cannot be more open than the level of the file. The user must confirm.",
-                    {"source": "file to move", "destination": "the new path, with the file name"},
-                    ["source", "destination"],
+                    "Move or rename a file, of any format, or a whole folder, to a new path. The destination must not "
+                    "exist. The level of the destination cannot be more open than the level of the source. For several "
+                    "at once give `moves` instead of source and destination: the user confirms them all together.",
+                    {"source": "file or folder to move", "destination": "the new path, with the final name"},
+                    [],
+                    arrays={"moves": ("several to move, instead of source and destination", RELOCATION_ITEM)},
                 ),
                 _schema(
                     "copy",
-                    "Copy one file, of any format, to a new path. The destination must not exist. The level of the "
-                    "destination cannot be more open than the level of the file. The user must confirm.",
-                    {"source": "file to copy", "destination": "the new path, with the file name"},
-                    ["source", "destination"],
+                    "Copy a file, of any format, or a whole folder, to a new path. The destination must not "
+                    "exist. The level of the destination cannot be more open than the level of the source. For several "
+                    "at once give `moves` instead of source and destination: the user confirms them all together.",
+                    {"source": "file or folder to copy", "destination": "the new path, with the final name"},
+                    [],
+                    arrays={"moves": ("several to copy, instead of source and destination", RELOCATION_ITEM)},
+                ),
+                _schema(
+                    "trash",
+                    "Move files or folders to the Trash, where the user can recover them. Prefer it to deleting with "
+                    "code. The user must confirm.",
+                    {},
+                    ["paths"],
+                    arrays={"paths": ("the files and folders", {"type": "string"})},
                 ),
                 _schema(
                     "bash",
@@ -1058,80 +1086,253 @@ class ToolBox:
         file.write_text(new, encoding="utf-8")
         return f"replaced 1 occurrence in {path}"
 
-    def move(self, source: str, destination: str) -> str:
+    def move(self, source: str = "", destination: str = "", moves: list[dict[str, str]] | None = None) -> str:
         """
-        Move or rename one file, after the user confirms.
+        Move or rename files and folders, after the user confirms.
 
-        :param source: the file, relative to the working directory
-        :param destination: the new path, with the file name
+        :param source: the file or folder, relative to the working directory
+        :param destination: the new path, with the final name
+        :param moves: several ``{"source": ..., "destination": ...}`` at once, instead of the two above
         :return: a short message
         :raises ToolError: see ``_relocate``
         """
-        # the same rules as a copy; only the last step differs
-        return self._relocate("move", source, destination)
+        # one confirmation covers everything that was asked
+        return self._relocate("move", source, destination, moves)
 
-    def copy(self, source: str, destination: str) -> str:
+    def copy(self, source: str = "", destination: str = "", moves: list[dict[str, str]] | None = None) -> str:
         """
-        Copy one file, after the user confirms.
+        Copy files and folders, after the user confirms.
 
-        :param source: the file, relative to the working directory
-        :param destination: the new path, with the file name
+        :param source: the file or folder, relative to the working directory
+        :param destination: the new path, with the final name
+        :param moves: several ``{"source": ..., "destination": ...}`` at once, instead of the two above
         :return: a short message
         :raises ToolError: see ``_relocate``
         """
-        # the same rules as a move; only the last step differs
-        return self._relocate("copy", source, destination)
+        # one confirmation covers everything that was asked
+        return self._relocate("copy", source, destination, moves)
 
-    def _relocate(self, action: str, source: str, destination: str) -> str:
+    def trash(self, paths: list[str]) -> str:
         """
-        Move or copy one file inside the working directory.
+        Move files and folders to the Trash, after the user confirms.
 
-        Only a file can be given, and the destination must be a new name. The destination may not be more open than
-        the source, so the model cannot make a file visible by changing its name or folder: a table named ``.txt``
-        would go from structure only to masked text.
+        :param paths: the files and folders, relative to the working directory
+        :return: a short message
+        :raises ToolError: if a path is missing, hidden, outside the root, a link or protected, a folder holds a hidden
+            file, one path is inside another, or the user denies
+        """
+        # a text would be read as a list of letters
+        if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
+            raise ToolError("give the paths as a list of names")
+        self._reject_placeholders("moved to the Trash", *paths)
+
+        # check every path, and all that a folder holds, before anything moves
+        entries = []
+        lines = []
+        for path in paths:
+            entry = self._resolve(path)
+            if (self.root / path).is_symlink():
+                raise ToolError(f"links are not followed: {path}")
+            if entry == self.root:
+                raise ToolError("the project folder itself cannot be moved to the Trash")
+            inside = self._contents(entry)
+            if any(self._level(item) == Level.HIDDEN for item in inside):
+                raise ToolError(f"{path} cannot be moved to the Trash as a whole: do it file by file")
+            for item in [entry, *inside]:
+                self._reject_protected(item)
+            entries.append(entry)
+            count = sum(item.is_file() for item in inside)
+            lines.append(f"{path}  (a folder with {count} files)" if entry.is_dir() else path)
+        self._reject_overlaps(entries)
+
+        # ask once, then move; if one fails, the ones already moved come back
+        label = paths[0] if len(paths) == 1 else f"{len(paths)} items"
+        if not self.confirm("trash", label, "move to the Trash\n  " + "\n  ".join(lines)):
+            raise ToolError("user denied the change: nothing was moved to the Trash")
+        moved: list[tuple[Path | None, Path]] = []
+        try:
+            for entry in entries:
+                moved.append((entry, move_to_trash(entry)))
+        except OSError:
+            for origin, current in reversed(moved):
+                shutil.move(current, origin)
+            raise
+        self.last_change = self.keep_moves(moved) if self.keep_moves is not None else None
+        return f"moved to the Trash: {', '.join(paths)}"
+
+    def _relocate(self, action: str, source: str, destination: str, moves: list[dict[str, str]] | None = None) -> str:
+        """
+        Move or copy files and folders inside the working directory, all of them or none.
+
+        Each destination must be a new name. Nothing may become more open than it was, so the model cannot make a file
+        visible by changing its name or folder: a table named ``.txt`` would go from structure only to masked text.
 
         :param action: ``move`` or ``copy``
-        :param source: the file, relative to the working directory
-        :param destination: the new path, with the file name
+        :param source: the file or folder, relative to the working directory
+        :param destination: the new path, with the final name
+        :param moves: several ``{"source": ..., "destination": ...}`` at once, instead of the two above
         :return: a short message
-        :raises ToolError: if a path is outside the root or hidden, a placeholder is unknown, the source is not a file or
-            is a link, the destination exists or is more open than the source, a path to change is
-            protected, or the user denies
+        :raises ToolError: if the arguments are not one pair or a list of pairs, two of them overlap, one is refused by
+            ``_check_relocation``, or the user denies
+        """
+        # one pair, or a list of them, never both
+        if moves is None:
+            requested = [(source, destination)]
+        elif source or destination or not isinstance(moves, list) or not moves:
+            raise ToolError("give source and destination, or a list of moves")
+        elif not all(isinstance(item, dict) and set(item) == {"source", "destination"} for item in moves):
+            raise ToolError("each move needs a source and a destination")
+        else:
+            requested = [(str(item["source"]), str(item["destination"])) for item in moves]
+        if not all(old and new for old, new in requested):
+            raise ToolError("give a source and a destination")
+
+        # check everything before anything changes, then that no two of them touch each other
+        checked = [self._check_relocation(action, old, new) for old, new in requested]
+        self._reject_overlaps([origin for origin, _, _ in checked])
+        self._reject_overlaps([target for _, target, _ in checked])
+
+        # ask the user once for all of them
+        lines = []
+        for (old, new), (origin, _, pairs) in zip(requested, checked):
+            count = sum(item.is_file() for item, _ in pairs)
+            folder = f"\n  a folder with {count} files" if origin.is_dir() else ""
+            lines.append(f"{action} {old}\n  to {new}{folder}")
+        label = f"{requested[0][0]} -> {requested[0][1]}" if len(requested) == 1 else f"{len(requested)} items"
+        if not self.confirm(action, label, "\n".join(lines)):
+            raise ToolError(f"user denied the change: nothing was {RELOCATE_DONE[action]}")
+
+        # what code wrote keeps its mark under the new name
+        for _, _, pairs in checked:
+            for old_path, new_path in pairs:
+                for results in (self._data_results, self._code_results, self._unseen_results):
+                    if self._name(old_path) in results:
+                        results.add(self._name(new_path))
+
+        # do it; if one fails, undo the ones already done
+        done: list[tuple[Path, Path]] = []
+        try:
+            for origin, target, _ in checked:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                done.append((origin, target))
+                if action == "move":
+                    shutil.move(origin, target)
+                elif origin.is_dir():
+                    shutil.copytree(origin, target)
+                else:
+                    shutil.copy2(origin, target)
+        except OSError:
+            self._roll_back(action, done)
+            raise
+        if self.keep_moves is not None:
+            self.last_change = self.keep_moves([(old if action == "move" else None, new) for old, new in done])
+        return "\n".join(f"{RELOCATE_DONE[action]} {old} to {new}" for old, new in requested)
+
+    def _check_relocation(
+        self, action: str, source: str, destination: str
+    ) -> tuple[Path, Path, list[tuple[Path, Path]]]:
+        """
+        Check one move or copy, without changing anything.
+
+        :param action: ``move`` or ``copy``
+        :param source: the file or folder, relative to the working directory
+        :param destination: the new path, with the final name
+        :return: the resolved source and destination, and the pairs of ``_relocation_pairs``
+        :raises ToolError: if a path is outside the root or hidden, a placeholder is unknown, the source is a link, the
+            destination exists, is inside the source or is more open than it, a path to change is protected, or a
+            folder holds something that cannot be moved
         """
         # unresolved placeholders would end up in the name of a file as they are
         self._reject_placeholders("changed", source, destination)
 
-        # the source is a plain file the model may know about; links are not followed, so no one can move their target
+        # the source is something the model may know about; links are not followed, so no one can move their target
         origin = self._resolve(source)
         if (self.root / source).is_symlink():
             raise ToolError(f"links are not followed: {source}")
-        if not origin.is_file():
-            raise ToolError(f"not a file: {source}")
+        if origin == self.root:
+            raise ToolError("the project folder itself cannot be moved or copied")
 
-        # the destination is a new name, at the same level or more closed
+        # the destination is a new name outside the source
         target = self._resolve(destination, must_exist=False)
         if target.exists():
             raise ToolError(f"already exists: {destination}")
+        if target.is_relative_to(origin):
+            raise ToolError("a folder cannot go inside itself")
 
-        # a protected file cannot be moved away, and nothing can be put in a protected place
-        if action == "move":
-            self._reject_protected(origin)
-        self._reject_protected(target)
-        if self._level(target) > self._level(origin):
-            raise ToolError("the destination is more open than the file: choose a name or folder at the same level")
+        # every path that changes place is checked, the folder and what it holds
+        return origin, target, self._relocation_pairs(action, origin, target)
 
-        # ask the user, then make the folders inside the root and do it
-        if not self.confirm(action, f"{source} -> {destination}", f"{action} {source}\n  to {destination}"):
-            raise ToolError(f"user denied the change: nothing was {RELOCATE_DONE[action]}")
-        for results in (self._data_results, self._code_results, self._unseen_results):
-            if self._name(origin) in results:
-                results.add(self._name(target))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if action == "move":
-            shutil.move(origin, target)
-        else:
-            shutil.copy2(origin, target)
-        return f"{RELOCATE_DONE[action]} {source} to {destination}"
+    @staticmethod
+    def _reject_overlaps(paths: list[Path]) -> None:
+        """
+        Refuse a list where one path is another one or is inside it.
+
+        :param paths: the resolved paths
+        :return: nothing
+        :raises ToolError: if two of them overlap
+        """
+        # sorted by parts, a path comes right before what is inside it
+        ordered = sorted(paths, key=lambda path: path.parts)
+        if any(second.is_relative_to(first) for first, second in itertools.pairwise(ordered)):
+            raise ToolError("the same path, or one inside another, is given twice")
+
+    @staticmethod
+    def _roll_back(action: str, done: list[tuple[Path, Path]]) -> None:
+        """
+        Undo the moves or copies of a list that could not be finished.
+
+        :param action: ``move`` or ``copy``
+        :param done: the source and destination of what was started, in order
+        :return: nothing
+        """
+        # a moved entry goes back; a copy that was just made, maybe in part, is removed
+        for origin, target in reversed(done):
+            if action == "move":
+                if target.exists() and not origin.exists():
+                    shutil.move(target, origin)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+
+    @staticmethod
+    def _contents(folder: Path) -> list[Path]:
+        """
+        List everything inside a folder, noise folders too.
+
+        :param folder: a file or a folder
+        :return: the files and folders below it, none for a file
+        """
+        # links are listed, never followed
+        return [Path(parent) / name for parent, folders, names in os.walk(folder) for name in folders + names]
+
+    def _relocation_pairs(self, action: str, origin: Path, target: Path) -> list[tuple[Path, Path]]:
+        """
+        List what a move or a copy changes, and refuse it when one of those paths may not change place.
+
+        :param action: ``move`` or ``copy``
+        :param origin: the resolved source
+        :param target: the resolved destination
+        :return: the old and the new path of the source and of everything inside it
+        :raises ToolError: if something inside is hidden or a link, a path to change is protected, or a new path is
+            more open than the old one
+        """
+        # walk the whole folder, noise folders too, since all of it moves
+        pairs = [(item, target / item.relative_to(origin)) for item in [origin, *self._contents(origin)]]
+        for old, new in pairs:
+            # the answer for a hidden file and for a link is the same, and names neither
+            if old.is_symlink() or self._level(old) == Level.HIDDEN:
+                raise ToolError("this folder cannot be moved or copied as a whole: do it file by file")
+
+            # a protected file cannot be moved away, and nothing can be put in a protected place
+            if action == "move":
+                self._reject_protected(old)
+            self._reject_protected(new)
+            if self._level(new) > self._level(old):
+                raise ToolError(
+                    "the destination is more open than the source: choose a name or folder at the same level"
+                )
+        return pairs
 
     def git(
         self, action: str, path: str = "", message: str = "", count: str = str(DEFAULT_GIT_LOG), staged: bool = False

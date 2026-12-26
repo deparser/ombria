@@ -157,7 +157,7 @@ function callScenes(call) {
 export function createTeller() {
   // the calls whose result has not gone to the model yet, in order
   let calls = [];
-  const places = { code: 'sandbox', 'file changes': 'files', 'your tools': 'outside', 'git actions': 'outside' };
+  const places = { code: 'sandbox', 'file changes': 'files', deletions: 'files', 'your tools': 'outside', 'git actions': 'outside' };
 
   return (step) => {
     // the calls that were left open when a turn was stopped are not part of the next one
@@ -222,7 +222,7 @@ function scenes(step) {
 
   // a question to the user: nothing moves until the answer
   if (step.step === 'asked') {
-    const what = { code: 'run code', 'file changes': 'change a file', 'your tools': 'run your tool, with internet', 'git actions': 'use git',
+    const what = { code: 'run code', 'file changes': 'change a file', deletions: 'move files to the Trash', 'your tools': 'run your tool, with internet', 'git actions': 'use git',
       output: 'send the output of the code', unmasked: 'send text while names cannot be checked', continue: 'go on with more tools' }[step.group] || step.group;
     return [{
       waiting: move('ombria', 'you', '?', 'real', `Ombria asks you: may the model ${what}?`, 'Nothing happens until you answer.'),
