@@ -7,6 +7,8 @@
 - Settings → Defaults: open CSV and TSV files as a table or as text (a table by default now), keep the first column of
   tables in sight, file font and size, and “Get started” at startup.
 - Fixed: Stop now ends the turn while the model is answering, instead of showing the answer when it arrives.
+- Settings → Model: what narrows the choice of the model is above the list, the model settings have their own section,
+  and values with a minimum and a maximum have a slider.
 - Fixed: the chat stays at the end of the conversation when you switch tabs or move panels.
 
 ## 0.1.0 (2026-12-25)
