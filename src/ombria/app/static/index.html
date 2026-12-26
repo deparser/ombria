@@ -352,7 +352,15 @@
               <input id="model-search" class="field-input" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off">
               <button type="button" id="model-refresh" class="ghost-btn">Refresh</button>
             </div>
-            <label id="sort-field" class="field"><span>Provider choice</span><select id="set-sort" class="field-input"></select></label>
+            <div id="model-filters" class="field-grid">
+              <label class="field"><span>Made by</span><select id="model-maker" class="field-input"></select></label>
+              <label class="field"><span>Order the list by</span><select id="model-order" class="field-input">
+                <option value="price">Input price, lowest first</option>
+                <option value="output">Output price, lowest first</option>
+                <option value="context">Context, largest first</option>
+                <option value="name">Name</option>
+              </select></label>
+            </div>
             <div id="model-list" class="model-list" role="listbox" aria-label="Models of the provider"></div>
             <div id="model-note" class="hint">Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.</div>
             <label class="field"><span>Selected model</span>
@@ -363,6 +371,7 @@
           <section class="key-box" aria-labelledby="params-title">
             <h3 id="params-title" class="panel-title small">Model settings</h3>
             <label id="effort-field" class="field"><span>Reasoning effort</span><select id="set-effort" class="field-input"></select></label>
+            <label id="sort-field" class="field"><span>Provider that runs the model</span><select id="set-sort" class="field-input"></select></label>
             <div class="field slider-field"><label for="set-temperature">Temperature</label>
               <div class="slider-row">
                 <input type="range" data-for="set-temperature" min="0" max="2" step="0.1" aria-label="Temperature">

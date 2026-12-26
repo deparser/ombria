@@ -4968,6 +4968,12 @@ import { createViewer } from './viewer.js';
     providers: [], profiles: [], modelsBy: {}, confirmed: [], provider: '', active: '',
   };
   const MAX_LISTED_MODELS = 200;
+  const makerOf = (item) => item.id.split('/')[0];
+  const MODEL_ORDERS = {
+    output: (a, b) => (a.completion ?? Infinity) - (b.completion ?? Infinity),
+    context: (a, b) => (b.context ?? 0) - (a.context ?? 0),
+    name: (a, b) => a.name.localeCompare(b.name),
+  };
   const SORT_LABELS = { price: 'cheapest first', throughput: 'fastest output first', latency: 'lowest latency first' };
   const ADD_PROVIDER = '__add__';
   const CATALOG_NOTE = 'Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.';
@@ -5518,15 +5524,37 @@ import { createViewer } from './viewer.js';
       list.append(h('div', { class: 'empty-note', text: `${result.error}.${hint}` }));
       return;
     }
+    renderModelFilters();
     renderModelList();
     renderEfforts($('set-effort').value);
+  }
+
+  /**
+   * Offer the makers of the loaded models, keeping the chosen one when it is among them. Only the catalog has the prices
+   * and the sizes the list can be ordered by, so without it there is nothing to filter.
+   */
+  function renderModelFilters() {
+    $('model-filters').hidden = !settingsState.catalog;
+    const names = new Map();
+    for (const item of settingsState.models) {
+      // a name reads "Maker: Model"; the id starts with the maker too
+      names.set(makerOf(item), item.name.includes(':') ? item.name.split(':')[0] : makerOf(item));
+    }
+    const select = $('model-maker');
+    const chosen = select.value;
+    clear(select);
+    select.append(h('option', { value: '', text: 'Anyone' }));
+    for (const [id, name] of [...names].sort((a, b) => a[1].localeCompare(b[1]))) select.append(h('option', { value: id, text: name }));
+    select.value = names.has(chosen) ? chosen : '';
   }
 
   /**
    * Draw the models of the sheet that match its search.
    */
   function renderModelList() {
-    drawModels($('model-list'), settingsState, $('model-search').value, $('set-model').value.trim(), (item) => chooseModel(item.id));
+    const view = settingsState.catalog ? { maker: $('model-maker').value, order: $('model-order').value } : {};
+    drawModels($('model-list'), settingsState, $('model-search').value, $('set-model').value.trim(), (item) => chooseModel(item.id), view);
+    $('model-list').scrollTop = 0;
   }
 
   /**
@@ -5537,11 +5565,15 @@ import { createViewer } from './viewer.js';
    * @param {string} selected the id of the model in use
    * @param {function(Object): void} choose called with the model the user picks
    */
-  function drawModels(list, source, search, selected, choose) {
-    // filter by name or id, ignoring case
-    const query = search.trim().toLowerCase();
-    const found = source.models.filter((item) => !query
-      || item.id.toLowerCase().includes(query) || item.name.toLowerCase().includes(query));
+  function drawModels(list, source, search, selected, choose, { maker = '', order = 'price' } = {}) {
+    // every word must be in the name or the id, in any order, ignoring case
+    const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = source.models.filter((item) => {
+      const text = `${item.name} ${item.id}`.toLowerCase();
+      return (!maker || makerOf(item) === maker) && words.every((word) => text.includes(word));
+    });
+    // the catalog comes with the lowest input price first; an unknown value goes last
+    if (order !== 'price') found.sort(MODEL_ORDERS[order]);
     clear(list);
     if (!found.length) {
       list.append(h('div', { class: 'empty-note', text: 'No model matches.' }));
@@ -5848,12 +5880,13 @@ import { createViewer } from './viewer.js';
       $(id).addEventListener('change', () => saveDefault(name, read($(id))));
     }
     // a change in the two tabs that need Save keeps the buttons on every tab
-    const changed = (event) => { if (event.target.closest('#settings-pane-model, #settings-pane-privacy')) settingsState.dirty = true; };
+    const changed = (event) => { if (event.target.closest('#settings-pane-model, #settings-pane-privacy') && !event.target.closest('#model-filters, #model-search')) settingsState.dirty = true; };
     $('settings').addEventListener('input', changed);
     $('settings').addEventListener('change', changed);
     $('model-list').addEventListener('click', changed);
     $('provider-remove').addEventListener('click', removeProvider);
     $('model-search').addEventListener('input', renderModelList);
+    for (const id of ['model-maker', 'model-order']) $(id).addEventListener('change', renderModelList);
     $('set-model').addEventListener('input', () => { renderModelList(); renderEfforts($('set-effort').value); });
     $('settings').addEventListener('click', (event) => { if (event.target === $('settings')) closeSettings(); });
     $('settings').addEventListener('keydown', (event) => {

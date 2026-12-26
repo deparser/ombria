@@ -895,6 +895,7 @@ h3.md-h { font-size: var(--fs-heading); }
 .field.check { flex-direction: row; align-items: center; gap: var(--space-sm); color: var(--text); }
 .field.check input { flex: none; }
 #set-model { font-family: var(--mono); }
+.field-grid[hidden] { display: none; }
 .field-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--space-md); align-items: end; }
 .hint-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs) var(--space-md); }
 .slider-row { display: flex; align-items: center; gap: var(--space-sm); }
