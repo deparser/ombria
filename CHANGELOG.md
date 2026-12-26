@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed: Stop now ends the turn while the model is answering, instead of showing the answer when it arrives.
+- Fixed: the chat stays at the end of the conversation when you switch tabs or move panels.
 
 ## 0.1.0 (2026-12-25)
 
