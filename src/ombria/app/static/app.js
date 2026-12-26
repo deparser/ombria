@@ -1859,7 +1859,8 @@ import { createViewer } from './viewer.js';
    */
   function renderWorkbench() {
     const shape = JSON.stringify(shapeOf(root));
-    if (shape !== shownShape) {
+    const reshaped = shape !== shownShape;
+    if (reshaped) {
       shownShape = shape;
       const kept = new Set(groups().map((group) => group.id));
       for (const [id, frame] of [...frames]) {
@@ -1876,6 +1877,8 @@ import { createViewer } from './viewer.js';
     applyMaximize();
     renderTabs();
     renderEditor();
+    // a new layout moves the frames, with the chats in them
+    if (reshaped) showLatest($('workbench'));
     $('btn-term-strip').setAttribute('aria-pressed', String(hasKey('terminal')));
     saveWorkbench();
   }
@@ -1995,6 +1998,7 @@ import { createViewer } from './viewer.js';
       if (view.el.parentElement !== frame.viewPart) {
         moveViewsOut(frame);
         frame.viewPart.append(view.el);
+        showLatest(view.el);
         if (view.onShow) view.onShow();
       }
     } else moveViewsOut(frame);
@@ -3567,6 +3571,24 @@ import { createViewer } from './viewer.js';
   }
 
   /**
+   * Show the end of every conversation, and of what was sent, inside an element. The browser forgets how far a part
+   * was scrolled when it is moved or hidden, and would show its start again.
+   * @param {ParentNode} el where to look
+   */
+  function showLatest(el) {
+    for (const part of el.querySelectorAll('.chat-log, #sent-lanes')) part.scrollTop = part.scrollHeight;
+  }
+
+  // a part that comes back in sight had no height while it was hidden
+  const hiddenParts = new WeakSet();
+  const returning = new ResizeObserver((entries) => {
+    for (const { target } of entries) {
+      if (!target.clientHeight) hiddenParts.add(target);
+      else if (hiddenParts.delete(target)) target.scrollTop = target.scrollHeight;
+    }
+  });
+
+  /**
    * Make the pane of one chat: a clone of the chat template, empty and not yet on the page.
    * @param {string} id the chat id in the window
    * @returns {Object} the chat: its pane, its log and the saved id, which is set once the chat has one
@@ -3578,6 +3600,7 @@ import { createViewer } from './viewer.js';
     pane.dataset.chat = id;
     const view = { chatId: null, pane, log: pane.querySelector('.chat-log'), tab: 'chat' };
     state.chatViews.set(id, view);
+    returning.observe(view.log);
 
     // each tab names the part it shows, so a screen reader can tell the two apart
     for (const button of pane.querySelectorAll('.chat-bar .sub-tab')) {
@@ -5743,6 +5766,7 @@ import { createViewer } from './viewer.js';
       if (button) setSettingsTab(button.dataset.pane);
     });
     $('settings-tabs').addEventListener('keydown', settingsTabKey);
+    returning.observe($('sent-lanes'));
     // a change in the two tabs that need Save keeps the buttons on every tab
     const changed = (event) => { if (event.target.closest('#settings-pane-model, #settings-pane-privacy')) settingsState.dirty = true; };
     $('settings').addEventListener('input', changed);
