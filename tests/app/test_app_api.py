@@ -522,6 +522,29 @@ def test_stop_ends_a_turn_that_waits_for_the_user(workdir, analyzer):
     assert any(event["type"] == "assistant" for event in collect(api, lambda event: event["type"] == "done"))
 
 
+def test_stop_does_not_wait_for_the_answer_of_the_model(workdir, analyzer):
+    # the model is slow to answer; the user presses Stop meanwhile
+    asked, release = threading.Event(), threading.Event()
+    api, client = make_api(workdir, analyzer, ["Too late.", "Hi."])
+    create = client.chat.completions.create
+
+    def slow_create(**request):
+        asked.set()
+        release.wait(5)
+        return create(**request)
+
+    client.chat.completions.create = slow_create
+    api.send("hello")
+    assert asked.wait(5)
+    assert api.stop() == {"ok": True}
+
+    # the turn ends while the request is still out, and its answer is never shown
+    events = collect(api, lambda event: event["type"] == "done", timeout=2)
+    assert any(event["type"] == "stopped" for event in events)
+    assert not any(event["type"] in ("assistant", "error") for event in events)
+    release.set()
+
+
 def test_stop_while_the_session_gets_ready_sends_nothing(workdir, analyzer):
     # the first message waits for the session (the models load); the user presses Stop meanwhile
     ready = threading.Event()

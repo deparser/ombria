@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: Stop now ends the turn while the model is answering, instead of showing the answer when it arrives.
+
 ## 0.1.0 (2026-12-25)
 
 First public version.
