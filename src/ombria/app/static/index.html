@@ -344,29 +344,47 @@
             </div>
             <div id="key-note" class="hint"></div>
           </section>
-          <label class="field"><span>Model</span>
-            <input id="set-model" class="field-input" spellcheck="false" autocomplete="off" aria-describedby="model-note">
-          </label>
-          <div class="model-tools">
-            <label for="model-search" class="sr-only">Search models</label>
-            <input id="model-search" class="field-input" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off">
-            <button type="button" id="model-refresh" class="ghost-btn">Refresh</button>
-          </div>
-          <div id="model-list" class="model-list" role="listbox" aria-label="Models of the provider"></div>
-          <div id="model-note" class="hint">Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.</div>
-          <div class="field-grid">
-            <label id="effort-field" class="field"><span>Reasoning effort</span><select id="set-effort" class="field-input"></select></label>
+          <!-- what narrows the choice of the model comes first, above the list -->
+          <section class="key-box" aria-labelledby="model-title">
+            <h3 id="model-title" class="panel-title small">Model</h3>
+            <div class="model-tools">
+              <label for="model-search" class="sr-only">Search models</label>
+              <input id="model-search" class="field-input" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off">
+              <button type="button" id="model-refresh" class="ghost-btn">Refresh</button>
+            </div>
             <label id="sort-field" class="field"><span>Provider choice</span><select id="set-sort" class="field-input"></select></label>
-            <label class="field"><span>Temperature</span>
-              <input id="set-temperature" class="field-input" type="number" step="0.1" min="0" max="2" placeholder="model default"></label>
+            <div id="model-list" class="model-list" role="listbox" aria-label="Models of the provider"></div>
+            <div id="model-note" class="hint">Only models that can use tools and have an endpoint on the zero data retention list of OpenRouter. Prices per million tokens, input / output.</div>
+            <label class="field"><span>Selected model</span>
+              <input id="set-model" class="field-input" spellcheck="false" autocomplete="off" aria-describedby="model-note">
+            </label>
+          </section>
+          <!-- how the chosen model answers; where a value has both ends, a slider goes with the box -->
+          <section class="key-box" aria-labelledby="params-title">
+            <h3 id="params-title" class="panel-title small">Model settings</h3>
+            <label id="effort-field" class="field"><span>Reasoning effort</span><select id="set-effort" class="field-input"></select></label>
+            <div class="field slider-field"><label for="set-temperature">Temperature</label>
+              <div class="slider-row">
+                <input type="range" data-for="set-temperature" min="0" max="2" step="0.1" aria-label="Temperature">
+                <input id="set-temperature" class="field-input" type="number" min="0" max="2" step="0.1" placeholder="default">
+              </div>
+            </div>
             <label class="field"><span>Max answer tokens</span>
               <input id="set-max-tokens" class="field-input" type="number" step="1" min="256" placeholder="model default"></label>
-            <label class="field"><span>Steps per message (tools)</span>
-              <input id="set-iterations" class="field-input" type="number" step="1" min="1" max="50"></label>
-            <label class="field"><span>Summarize the chat after (tokens)</span>
-              <input id="set-compact" class="field-input" type="number" step="1000" min="10000" max="1000000"></label>
+            <div class="field slider-field"><label for="set-iterations">Steps per message (tools)</label>
+              <div class="slider-row">
+                <input type="range" data-for="set-iterations" min="1" max="50" step="1" aria-label="Steps per message (tools)">
+                <input id="set-iterations" class="field-input" type="number" min="1" max="50" step="1">
+              </div>
+            </div>
+            <div class="field slider-field"><label for="set-compact">Summarize the chat after (tokens)</label>
+              <div class="slider-row">
+                <input type="range" data-for="set-compact" min="10000" max="1000000" step="1000" aria-label="Summarize the chat after (tokens)">
+                <input id="set-compact" class="field-input" type="number" min="10000" max="1000000" step="1000">
+              </div>
+            </div>
             <div class="hint">When a conversation grows past this size, the older messages become a summary. A model that takes less is summarized sooner.</div>
-          </div>
+          </section>
         </div>
         <div id="settings-pane-privacy" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-privacy" hidden>
           <!-- on OpenRouter, what Ombria asks on every request and what only the account decides; elsewhere, what can be said -->
@@ -446,8 +464,11 @@
             <span>Keep the first column of a table in sight, unless you change it for that table</span></label>
           <div class="field-grid">
             <label class="field"><span>File font</span><select id="default-font" class="field-input"></select></label>
-            <label class="field"><span>File text size</span>
-              <input id="default-size" class="field-input" type="number" step="1" min="9" max="32"></label>
+            <div class="field slider-field"><label for="default-size">File text size</label>
+              <div class="slider-row">
+                <input type="range" data-for="default-size" min="9" max="32" step="1" aria-label="File text size">
+                <input id="default-size" class="field-input" type="number" min="9" max="32" step="1">
+              </div>
             </div>
           </div>
           <label class="field check"><input id="default-walkthrough" type="checkbox">

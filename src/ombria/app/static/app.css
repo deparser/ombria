@@ -897,6 +897,10 @@ h3.md-h { font-size: var(--fs-heading); }
 #set-model { font-family: var(--mono); }
 .field-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--space-md); align-items: end; }
 .hint-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs) var(--space-md); }
+.slider-row { display: flex; align-items: center; gap: var(--space-sm); }
+.slider-row input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--primary); }
+.slider-row input[type="range"].unset { opacity: 0.45; }
+.slider-row .field-input { flex: 0 0 96px; min-width: 0; }
 .model-tools { display: flex; gap: var(--space-sm); }
 .model-tools input { flex: 1 1 auto; min-width: 0; }
 .model-list { height: 220px; overflow-y: auto; border: var(--line); border-radius: var(--radius-md); background: var(--bg-sunken); }

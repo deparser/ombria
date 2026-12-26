@@ -5118,6 +5118,7 @@ import { createViewer } from './viewer.js';
     $('default-font').value = preferences.file_font;
     $('default-size').value = preferences.file_font_size;
     $('default-walkthrough').checked = preferences.show_walkthrough;
+    syncSliders();
   }
 
   /**
@@ -5415,6 +5416,35 @@ import { createViewer } from './viewer.js';
   }
 
   /**
+   * Put every slider of the settings where its box is. An empty box means the default: the slider is dimmed then.
+   */
+  function syncSliders() {
+    for (const slider of document.querySelectorAll('#settings input[type="range"]')) syncSlider(slider);
+  }
+
+  /**
+   * Put one slider where its box is.
+   * @param {HTMLInputElement} slider the slider; `data-for` names its box
+   */
+  function syncSlider(slider) {
+    const { value } = $(slider.dataset.for);
+    slider.classList.toggle('unset', value === '');
+    slider.value = value === '' ? String((Number(slider.min) + Number(slider.max)) / 2) : value;
+  }
+
+  /**
+   * Keep a slider and its box on the same value, whichever of the two is used.
+   * @param {HTMLInputElement} slider the slider
+   */
+  function linkSlider(slider) {
+    const box = $(slider.dataset.for);
+    slider.addEventListener('input', () => { box.value = slider.value; slider.classList.remove('unset'); });
+    // the release of the slider is a change of the box, for the choices saved at once
+    slider.addEventListener('change', () => box.dispatchEvent(new Event('change', { bubbles: true })));
+    box.addEventListener('input', () => syncSlider(slider));
+  }
+
+  /**
    * Put saved values in the fields of the sheet.
    * @param {Object} values the settings
    */
@@ -5433,6 +5463,7 @@ import { createViewer } from './viewer.js';
     for (const name of settingsState.sorts) sort.append(h('option', { value: name, text: SORT_LABELS[name] || name }));
     sort.value = values.sort;
     renderEfforts(values.effort);
+    syncSliders();
   }
 
   /**
@@ -5479,7 +5510,7 @@ import { createViewer } from './viewer.js';
     settingsState.models = result.error ? [] : result.models;
     settingsState.catalog = Boolean(result.catalog);
     $('model-note').textContent = settingsState.catalog ? CATALOG_NOTE
-      : `The models ${provider.name} lists. Type a model name above if yours is missing.`;
+      : `The models ${provider.name} lists. Type a model name below if yours is missing.`;
     if (result.error) {
       clear(list);
       // the messages of other providers already say a name can be typed; the OpenRouter catalog adds it here
@@ -5804,6 +5835,7 @@ import { createViewer } from './viewer.js';
       if (button) setSettingsTab(button.dataset.pane);
     });
     $('settings-tabs').addEventListener('keydown', settingsTabKey);
+    for (const slider of document.querySelectorAll('#settings input[type="range"]')) linkSlider(slider);
     returning.observe($('sent-lanes'));
     const defaults = {
       'default-table': ['table_on_open', (field) => field.value === 'table'],
