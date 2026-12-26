@@ -340,7 +340,9 @@ body.resizing.h { cursor: row-resize; }
   position: sticky; top: 0; z-index: 4; vertical-align: bottom; background-color: var(--bg-panel);
   font-family: var(--sans); font-weight: var(--fw-semibold); color: var(--text-bright);
 }
-.table-grid .column-type { display: block; font-weight: var(--fw-regular); font-size: calc(var(--file-size) - 2px); color: var(--text-dim); }
+.table-grid .column-resize { position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; }
+.table-grid .column-resize:hover, .table-grid .column-resize:active { background: var(--accent); }
+.table-grid .column-type { display: block; overflow: hidden; text-overflow: ellipsis; font-weight: var(--fw-regular); font-size: calc(var(--file-size) - 2px); color: var(--text-dim); }
 .table-grid .row-number { position: sticky; left: 0; z-index: 1; background-color: var(--bg-panel); color: var(--text-dim); text-align: right; }
 .table-grid td.frozen-col { position: sticky; z-index: 1; background-color: var(--bg-editor); }
 .table-grid td.frozen-row { position: sticky; z-index: 2; background-color: var(--bg-editor); }

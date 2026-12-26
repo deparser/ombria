@@ -1617,3 +1617,15 @@ def test_a_tool_with_internet_asks_in_every_mode_until_its_command_is_remembered
     api.set_tool("scripts/garden.py", "no")
     folder = next(node for node in api.tree()["children"] if node["path"] == "scripts")
     assert folder["children"][0]["tool"] == "no"
+
+
+def test_column_widths_are_kept_by_table_and_reject_bad_input(workdir, analyzer, tmp_path):
+    """The widths of a table come back after a restart, an empty set forgets them and a wrong one is refused."""
+    api, _ = make_api(workdir, analyzer, [])
+    api._options["preferences_path"] = tmp_path / "preferences.json"
+    assert api.column_widths() == {"widths": {}}
+    assert api.set_column_widths("a.csv\n", {"name": 120}) == {}
+    assert api.column_widths() == {"widths": {"a.csv\n": {"name": 120}}}
+    assert all("error" in api.set_column_widths("a.csv\n", bad) for bad in ({"name": 5}, {"name": "wide"}, [1]))
+    assert api.set_column_widths("a.csv\n", {}) == {}
+    assert api.column_widths() == {"widths": {}}

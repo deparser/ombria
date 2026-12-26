@@ -59,6 +59,8 @@ import { createViewer } from './viewer.js';
     searchOptions: { case: false, regex: false },
     // the choices of the window that Python keeps between runs; the walkthrough opens at startup until turned off
     preferences: { show_walkthrough: true, file_font: 'system', file_font_size: 13 },
+    // the column widths the user chose, by table; Python keeps them
+    widths: {},
     project: '',
     model: '',
     // the reasoning effort in use, empty for the model default, and the efforts the active provider accepts
@@ -1522,6 +1524,11 @@ import { createViewer } from './viewer.js';
     frame.modelView = createModelView(frame.modelEl);
     frame.tableView = createTableView(frame.tableEl, {
       edit: editTable, step: stepTable, canStep: canStepTable, refuse: (message) => failed({ error: message }),
+      widths: (table) => state.widths[table] || {},
+      setWidths: async (table, widths) => {
+        state.widths[table] = widths;
+        failed(await call('set_column_widths', table, widths));
+      },
     });
     frame.viewer = createViewer(frame.viewerEl, { load: (path, page) => call('preview', path, page), open: openOutside });
     // the model's view and the table view exclude each other
@@ -5884,6 +5891,8 @@ import { createViewer } from './viewer.js';
     // the choices that survive a restart are kept by Python: the web view forgets its own storage
     const saved = await call('preferences');
     if (!saved.error) Object.assign(state.preferences, saved.preferences);
+    const widths = await call('column_widths');
+    if (!widths.error) state.widths = widths.widths;
 
     applyFileText();
 

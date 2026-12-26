@@ -67,6 +67,7 @@ from ombria.agent.settings import (
 )
 from ombria.app.chats import CHATS_DIR, ChatStore, project_folder
 from ombria.app.checkpoints import Checkpoints
+from ombria.app.column_widths import load_column_widths, save_column_widths
 from ombria.app.preferences import PREFERENCES_PATH, load_preferences, save_preference
 from ombria.app.recent import RECENT_PATH, load_recent, remember_folder
 from ombria.app.runner import DEBUG_COMMANDS, run_command
@@ -2601,6 +2602,36 @@ class AppApi:
         """
         # the file keeps the other choices as they are
         return {"preferences": save_preference(name, value, self._options["preferences_path"])}
+
+    def _column_widths_path(self) -> Path:
+        """
+        Locate the file of the column widths, next to the preferences.
+
+        :return: the path of the file
+        """
+        return Path(self._options["preferences_path"]).with_name("columns.json")
+
+    @_guarded
+    def column_widths(self) -> dict[str, Any]:
+        """
+        Read the widths the user gave to the columns of the tables of this project.
+
+        :return: ``widths``, by table and column
+        """
+        return {"widths": load_column_widths(str(self._root), self._column_widths_path())}
+
+    @_guarded
+    def set_column_widths(self, table: str, widths: dict[str, int]) -> dict[str, Any]:
+        """
+        Save the column widths of one table.
+
+        :param table: the file and the sheet
+        :param widths: the widths by column; empty to go back to the automatic ones
+        :return: an empty answer
+        :raises ValueError: if a width is not valid
+        """
+        save_column_widths(str(self._root), table, widths, self._column_widths_path())
+        return {}
 
     @_guarded
     def recent_folders(self) -> dict[str, Any]:

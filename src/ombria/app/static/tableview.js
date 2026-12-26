@@ -15,6 +15,9 @@ const FREEZE_KEY = 'ombria.freeze';
 const NUMBER_TYPES = new Set(['integer', 'number']);
 // how many rows Page Up and Page Down move
 const PAGE_ROWS = 20;
+// how narrow and how wide a column can be dragged, in pixels; Python has the same limits
+const MIN_WIDTH = 40;
+const MAX_WIDTH = 1600;
 
 /**
  * Say a count with its word.
@@ -70,7 +73,8 @@ export function fromClipboard(text) {
  * @param {HTMLElement} el where it is drawn
  * @param {Object} actions what the window does, each with the file first: `edit(path, change)`, which returns a promise
  *   of whether the table changed, `step(path, name)` and `canStep(path, name)` for `undo` and `redo`; and
- *   `refuse(message)`, which shows why nothing happened
+ *   `refuse(message)`, which shows why nothing happened; then
+ *   `widths(table)` and `setWidths(table, widths)` for the column widths chosen by the user
  * @returns {Object} `show(path, view)`, `note(text, button)`, `shown()`, `commit()` and `focus()`
  */
 export function createTableView(el, actions) {
@@ -263,6 +267,85 @@ export function createTableView(el, actions) {
         cell.style.top = `${tops[row]}px`;
       }
     });
+  }
+
+  // ---------------------------------------------------------------- column widths
+
+  /** @returns {string} the name under which the width of a column is kept: it follows the column when others move */
+  const widthKey = (col) => sheet.columns[col]?.name || `#${col}`;
+
+  /**
+   * Draw a column with a width, or with the one of its content.
+   * @param {number} col the column
+   * @param {number} [size] the width in pixels
+   */
+  function sizeColumn(col, size) {
+    const value = size ? `${size}px` : '';
+    for (const line of grid.rows) {
+      const { style } = line.cells[col + 1];
+      style.width = value;
+      style.minWidth = value;
+      style.maxWidth = value;
+    }
+  }
+
+  /**
+   * Keep the width of a column, or forget it.
+   * @param {number} col the column
+   * @param {number} [size] the width in pixels; without it the column fits its content again
+   */
+  function saveWidth(col, size) {
+    const widths = { ...actions.widths(place()) };
+    if (size) widths[widthKey(col)] = size;
+    else delete widths[widthKey(col)];
+    actions.setWidths(place(), widths);
+    sizeColumn(col, size);
+    placeFrozen();
+  }
+
+  /** Let every column of the shown table fit its content again. */
+  function resetWidths() {
+    actions.setWidths(place(), {});
+    for (let col = 0; col < width(); col += 1) sizeColumn(col);
+    placeFrozen();
+  }
+
+  /**
+   * Follow the pointer that drags the right edge of a column, and keep the width it has when released.
+   * @param {MouseEvent} event the press on the edge
+   */
+  function dragWidth(event) {
+    // the press does not select the column
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    const head = event.target.closest('th');
+    const col = head.cellIndex - 1;
+    const from = event.clientX;
+    const start = head.getBoundingClientRect().width;
+    let size = 0;
+    const move = (next) => {
+      size = Math.round(Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, start + next.clientX - from)));
+      sizeColumn(col, size);
+      placeFrozen();
+    };
+    const up = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+      // a press without a move changes nothing
+      if (size && head.isConnected) saveWidth(col, size);
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  }
+
+  /** @returns {Array<Object>} the entries about the widths, which work on a read-only table too */
+  function widthItems() {
+    const widths = actions.widths(place());
+    return [
+      { label: `Fit “${columnName()}” to its content`, run: () => saveWidth(selection.col), off: !widths[widthKey(selection.col)] },
+      { label: 'Reset all column widths', run: resetWidths, off: !Object.keys(widths).length },
+    ];
   }
 
   // the sizes change with the fonts, the zoom and the cell being written
@@ -561,7 +644,7 @@ export function createTableView(el, actions) {
     const inside = (spot.row < 0 ? selection.kind === 'cols' : spot.row >= area.top && spot.row <= area.bottom)
       && (spot.col < 0 ? selection.kind === 'rows' : spot.col >= area.left && spot.col <= area.right);
     if (!inside) pick(spot, false);
-    openMenu([...insertItems(), null, ...deleteItems(), null, ...sortItems(), null, ...freezeItems()], { x: event.clientX, y: event.clientY });
+    openMenu([...insertItems(), null, ...deleteItems(), null, ...sortItems(), null, ...widthItems(), null, ...freezeItems()], { x: event.clientX, y: event.clientY });
   });
 
   // ---------------------------------------------------------------- the bar and the menus
@@ -670,7 +753,7 @@ export function createTableView(el, actions) {
       step('redo', 'Redo'),
       menu('Insert', 'Add rows or columns next to the selection', insertItems, true),
       menu('Delete', 'Delete the selected rows or columns', deleteItems, true),
-      menu('Column', 'Sort by the selected column, or rename it', sortItems, true),
+      menu('Column', 'Sort by the selected column, rename it or reset its width', () => [...sortItems(), null, ...widthItems()], false),
       menu('Freeze', 'Keep the first rows or columns in sight while you scroll. It does not change the file.', freezeItems, false),
     ]), position, h('span', { class: 'table-count', text: `${sheet.shown < sheet.row_count ? `The first ${sheet.shown} of ${count}` : count}, ${plural(sheet.columns.length, 'column')}` }));
   }
@@ -699,6 +782,11 @@ export function createTableView(el, actions) {
       h('th', { class: 'row-number', text: '#' }),
       ...columns.map((column) => h('th', { title: column.type ? `${column.name}\nType: ${column.type}` : null }, [
         h('span', { text: column.name }), h('span', { class: 'column-type', text: column.type }),
+        // the right edge: drag it to resize, double click it to fit the content
+        h('span', { class: 'column-resize', title: 'Drag to resize, double click to fit', on: {
+          mousedown: dragWidth,
+          dblclick: (event) => { event.stopPropagation(); saveWidth(event.target.closest('th').cellIndex - 1); },
+        } }),
       ])),
     ]);
 
@@ -714,6 +802,8 @@ export function createTableView(el, actions) {
     scroll.replaceChildren(grid);
     if (!bar.isConnected) el.replaceChildren(bar, scroll, keys);
     drawBar();
+    const widths = actions.widths(place());
+    columns.forEach((column, at) => { if (widths[widthKey(at)]) sizeColumn(at, widths[widthKey(at)]); });
     placeFrozen();
     watcher.observe(grid);
 
