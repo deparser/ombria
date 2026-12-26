@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Masking: a place such as "Trevo d'Orsa" is taken whole when only its last word is found, and a city written in
+  lowercase is masked when the model is sure of it.
 - Table view: drag the edge of a column to resize it, double click the edge to fit it to its content, or reset all the
   widths from the Column menu. The widths are kept in `~/.ombria/columns.json`.
 - Settings → Defaults: open CSV and TSV files as a table or as text (a table by default now), keep the first column of

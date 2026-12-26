@@ -352,3 +352,24 @@ def test_the_date_of_an_event_is_not_taken_for_a_birth_date(masker):
 
     # a birth date written as such is masked
     assert "03/04/1980" not in masker.mask("Mario Rossi è nato a Roma il 03/04/1980.")
+
+
+def test_a_place_found_by_its_last_word_is_taken_whole(masker):
+    """When only "Orsa" of "Trevo d'Orsa" is found, the first word is taken too, but not an ordinary word."""
+    # the finding a model gives when it reads only the second half of the name
+    for text, expected in (("Arrivo a Trevo d'Orsa", "Trevo d'Orsa"), ("Cena d'Orsa", "Orsa")):
+        start = text.index("Orsa")
+        found = [RecognizerResult("LOCATION", start, len(text), 0.9)]
+        results = masker._extend_places(text, found)
+        assert [text[item.start : item.end] for item in results] == [expected]
+
+
+def test_a_lowercase_city_is_masked_only_when_the_model_is_sure(masker):
+    """A city written in lowercase, as in a JSON value, leaves only as a placeholder."""
+    # the same word with a high and a low confidence
+    text = '{"destinazione": "innsbruck"}'
+    start = text.index("innsbruck")
+    sure, unsure = (RecognizerResult("LOCATION", start, start + 10, score) for score in (0.95, 0.6))
+    assert not masker._is_ignored(text, sure)
+    assert masker._is_ignored(text, unsure)
+    assert "innsbruck" not in masker.mask(text)

@@ -443,6 +443,14 @@ NAME_STOP_WORDS = frozenset(("sara", "otto", "mila"))
 # while a name is about as frequent as itself or more ("Marco" against "marco"). The margin is a log probability.
 VOCABULARY_SCORE_MARGIN = 0.5
 
+# A place of one word written in lowercase ("innsbruck" in a JSON file) is masked when the model is this sure of it.
+SURE_PLACE_SCORE = 0.9
+
+# The first word of a place such as "Trevo d'Orsa", written just before the part that was found.
+PLACE_HEAD_PATTERN = re.compile(r"(?<!\w)([A-ZÀ-Þ]\w+) d['’]$")
+# How far before a place its first word is looked for.
+MAX_PLACE_HEAD_CHARS = 40
+
 # Code identifiers, tested on the whole token around a finding: snake_case and UPPER_CASE, lowerCamelCase,
 # PascalCase with a long first part (names such as "DeSantis" or "McGregor" are not code), dotted module names,
 # file names and paths.
@@ -962,6 +970,9 @@ class Masker:
         # keep a surname that is also a common word ("Basso", "Conte") when it stands next to a person
         results = self._extend_people(text, results)
 
+        # take the whole of "Trevo d'Orsa" when only "Orsa" was found
+        results = self._extend_places(text, results)
+
         # ignore whitelisted values, names made only of common words such as greetings, and project paths
         results = [item for item in results if not self._is_ignored(text, item) and not self._in_path(text, item)]
 
@@ -1153,6 +1164,27 @@ class Masker:
         # return the merged people together with the other findings
         return [item for item in results if item.entity_type != PERSON_ENTITY] + merged
 
+    def _extend_places(self, text: str, results: list[RecognizerResult]) -> list[RecognizerResult]:
+        """
+        Start a place at its first word when only the part after "d'" was found, so half a name is not left in clear.
+
+        :param text: the original text
+        :param results: the findings
+        :return: the findings with those places extended
+        """
+        # an ordinary word before "d'" ("Cena d'Orsa") is not part of the name
+        extended = []
+        for item in results:
+            if item.entity_type == "LOCATION":
+                head = PLACE_HEAD_PATTERN.search(text, max(0, item.start - MAX_PLACE_HEAD_CHARS), item.start)
+                if head and not self._is_vocabulary_word(head.group(1)):
+                    item = RecognizerResult(
+                        item.entity_type, head.start(1), item.end, item.score, item.analysis_explanation,
+                        item.recognition_metadata,
+                    )
+            extended.append(item)
+        return extended
+
     def _is_surname_candidate(self, word: str) -> bool:
         """
         Tell whether a word next to a person can be a surname: capitalized, long enough, not a greeting or stop word.
@@ -1330,7 +1362,12 @@ class Masker:
                 and not any(word.casefold() in self.stop_words for word in words)
                 and not all(map(self._is_vocabulary_word, words))
             )
-            if not is_known and is_lowercase and not is_lowercase_name:
+            is_sure_place = (
+                finding.entity_type == "LOCATION"
+                and finding.score >= SURE_PLACE_SCORE
+                and not any(map(self._is_vocabulary_word, words))
+            )
+            if not is_known and is_lowercase and not is_lowercase_name and not is_sure_place:
                 return True
 
             # a company with its legal form is sure, and "s.r.l." has the shape of a module path
