@@ -1970,6 +1970,8 @@ class AppApi:
                 raise ValueError("there is nothing to summarize yet")
             self._busy = True
         try:
+            # a Stop of an earlier turn does not apply here
+            self._gateway.cancel.clear()
             count = self._gateway.compact()
             self._save_chat()
         finally:
@@ -2077,8 +2079,8 @@ class AppApi:
     @_guarded
     def stop(self) -> dict[str, Any]:
         """
-        Stop the turn that is running: a question waiting for the user is denied and the turn ends at its next step.
-        A model call or a command already running finishes first.
+        Stop the turn that is running: a question waiting for the user is denied, a running command is killed and the
+        answer of a model call already sent is not waited for.
 
         :return: ``{"ok": true}``
         """

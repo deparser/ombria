@@ -1,5 +1,6 @@
 """Talk to a model provider. Everything sent is masked first, and everything received is unmasked."""
 
+import functools
 import itertools
 import json
 import logging
@@ -74,6 +75,10 @@ def date_line(now: datetime) -> str:
     # the offset is written with a colon, as people read it
     offset = now.strftime("%z")
     return f"Today is {WEEKDAYS[now.weekday()]} {now:%Y-%m-%d} (time zone UTC{offset[:3]}:{offset[3:]})."
+
+
+# how often a model call checks whether the user pressed Stop
+CANCEL_POLL_SECONDS = 0.05
 
 
 class TurnCancelled(Exception):
@@ -475,6 +480,8 @@ class Gateway:
             return
         try:
             self.compact()
+        except TurnCancelled:
+            raise
         except Exception as error:  # noqa: BLE001
             log.warning("compaction failed: %s", type(error).__name__)
 
@@ -640,6 +647,7 @@ class Gateway:
         :param messages: the masked messages
         :param use_tools: whether to offer the tools to the model
         :return: the message of the answer, as received
+        :raises TurnCancelled: if the user stops the turn while the model is answering
         """
         # the provider's preset turns the chosen settings into its own parameters, then the tools when asked to
         options = shape_request(self.provider, self.effort, self.sort, self.request_options)
@@ -650,7 +658,11 @@ class Gateway:
         started = time.monotonic()
         log.info("model call: %s, %d messages, tools %s", self.model, len(messages), "on" if use_tools else "off")
         try:
-            response = self.client.chat.completions.create(model=self.model, messages=messages, **options)
+            response = self._unless_cancelled(
+                functools.partial(self.client.chat.completions.create, model=self.model, messages=messages, **options))
+        except TurnCancelled:
+            log.info("model call abandoned after %.1f s", time.monotonic() - started)
+            raise
         except Exception as error:
             log.warning("model call failed after %.1f s: %s", time.monotonic() - started, type(error).__name__)
             raise
@@ -677,6 +689,39 @@ class Gateway:
             getattr(response, "provider", "?"),
         )
         return message
+
+    def _unless_cancelled(self, request: Callable[[], Any]) -> Any:
+        """
+        Run a request in its own thread and wait for it, leaving at once when the user stops the turn.
+
+        A request already sent cannot be taken back: it ends by itself in the background and its answer is dropped.
+
+        :param request: the request to run
+        :return: what the request returned
+        :raises TurnCancelled: if the user stops the turn first
+        :raises Exception: any error of the request
+        """
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                outcome["response"] = request()
+            except BaseException as error:  # noqa: BLE001
+                outcome["error"] = error
+            finally:
+                done.set()
+
+        # a daemon thread, so an abandoned request never keeps the app from closing
+        threading.Thread(target=run, daemon=True, name="model-call").start()
+        while not done.wait(CANCEL_POLL_SECONDS):
+            if self.cancel.is_set():
+                break
+        if self.cancel.is_set():
+            raise TurnCancelled
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["response"]
 
 
 def _map_strings(value: Any, function: Callable[[str], str]) -> Any:
