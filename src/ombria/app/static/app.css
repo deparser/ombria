@@ -83,8 +83,8 @@ html, body { height: 100%; }
 #tree:focus-visible .row.selected { outline-color: var(--accent); }
 /* with nothing selected yet, the keyboard focus rings the tree itself */
 #tree:focus-visible:not(:has(.row.selected)) { box-shadow: inset 0 0 0 1px var(--accent); border-radius: var(--radius-md); }
-.row .guide { position: absolute; top: 0; bottom: 0; width: 1px; background: transparent; pointer-events: none; }
-#tree:hover .guide { background: var(--border); }
+.row .guide { position: absolute; top: 0; bottom: 0; width: 1px; background: #4a4a4a; pointer-events: none; }
+#tree:hover .guide { background: #6a6a6a; }
 .row.selected .guide { visibility: hidden; }
 .row .twistie {
   flex: 0 0 var(--icon); height: var(--icon); display: flex; color: var(--text-dim);
