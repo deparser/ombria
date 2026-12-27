@@ -729,13 +729,19 @@ import { createViewer } from './viewer.js';
     setSidebar(state.sidebar === view ? 'files' : view);
   }
 
+  // grows when an action on the repository starts and ends, so a status asked in between is known to be old
+  let gitActions = 0;
+  // what the source control panel shows, so that a status that changes nothing does not redraw it
+  let gitDrawn = '';
+
   /**
    * Ask for the repository status and redraw the status bar, the badge and the panel.
    */
   async function refreshGit() {
     if (state.closing) return;
+    const actions = gitActions;
     const status = await call('git_status');
-    if (status.error) return;
+    if (status.error || actions !== gitActions) return;
     state.git = status;
     const count = status.repo ? status.staged.length + status.changes.length : 0;
 
@@ -751,7 +757,8 @@ import { createViewer } from './viewer.js';
     const badge = $('git-badge');
     badge.hidden = !count;
     badge.textContent = count > 99 ? '99+' : String(count);
-    if (state.sidebar === 'git') renderGit(status);
+    // a redraw replaces every button, and a click that falls on it is lost
+    if (state.sidebar === 'git' && JSON.stringify([status, state.gitNote]) !== gitDrawn) renderGit(status);
   }
 
   /**
@@ -761,7 +768,9 @@ import { createViewer } from './viewer.js';
    * @returns {Promise<Object|null>} the new status, or null when it failed
    */
   async function gitCall(name, ...args) {
+    gitActions += 1;
     const result = await call(name, ...args);
+    gitActions += 1;
     state.gitNote = result && result.error ? result.error : '';
     if (state.gitNote) {
       if (state.git) renderGit(state.git);
@@ -857,6 +866,7 @@ import { createViewer } from './viewer.js';
    * @param {Object} status the answer of `git_status`
    */
   function renderGit(status) {
+    gitDrawn = JSON.stringify([status, state.gitNote]);
     const panel = $('git-panel');
     clear(panel);
 
