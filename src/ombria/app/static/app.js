@@ -232,16 +232,24 @@ import { createViewer } from './viewer.js';
 
   // ---------------------------------------------------------------- project tree
 
+  // the last tree drawn, to tell whether the folder changed on the disk
+  let treeDrawn = '';
+
   /**
    * Load the tree from Python and draw everything that depends on it.
+   * @param {boolean} [onlyChanged] a check in the background: draw only a tree that differs, and say nothing on failure
    */
-  async function loadTree() {
+  async function loadTree(onlyChanged = false) {
     // index the nodes by path
     const root = await call('tree');
     if (root.error) {
-      addChat(errorCard(root.error));
+      if (!onlyChanged) addChat(errorCard(root.error));
       return;
     }
+    // a redraw replaces every row, and a click that falls on it is lost
+    const drawn = JSON.stringify(root);
+    if (onlyChanged && drawn === treeDrawn) return;
+    treeDrawn = drawn;
     state.tree = root;
     state.nodes = new Map();
     (function walk(node) {
@@ -759,6 +767,15 @@ import { createViewer } from './viewer.js';
     badge.textContent = count > 99 ? '99+' : String(count);
     // a redraw replaces every button, and a click that falls on it is lost
     if (state.sidebar === 'git' && JSON.stringify([status, state.gitNote]) !== gitDrawn) renderGit(status);
+  }
+
+  /**
+   * Show what other programs did in the folder: new, moved or deleted files, and the status of the repository.
+   */
+  function refreshDisk() {
+    if (state.closing) return;
+    loadTree(true);
+    refreshGit();
   }
 
   /**
@@ -5939,7 +5956,7 @@ import { createViewer } from './viewer.js';
     });
     $('btn-explorer').addEventListener('click', () => setSidebar('files'));
     $('st-branch').addEventListener('click', (event) => { event.stopPropagation(); branchMenu('switch'); });
-    window.addEventListener('focus', refreshGit);
+    window.addEventListener('focus', refreshDisk);
     document.addEventListener('click', closeMenu);
     document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeMenu(); });
     window.addEventListener('blur', closeMenu);
@@ -6120,7 +6137,7 @@ import { createViewer } from './viewer.js';
     else $('tree').focus();
     await refreshSent();
     refreshGit();
-    setInterval(refreshGit, 10000);
+    setInterval(refreshDisk, 10000);
     pollAnalysis();
   }
 
