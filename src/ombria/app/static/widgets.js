@@ -593,6 +593,13 @@ export function createModelView(parent) {
 
 // ---------------------------------------------------------------- terminal
 
+// what the keys of a Mac do in a shell, sent as the codes a shell knows, like in the terminal of VS Code: to the start
+// and the end of the line, delete the line, and one word back and forward
+const MAC_KEYS = {
+  'meta ArrowLeft': '\x01', 'meta ArrowRight': '\x05', 'meta Backspace': '\x15',
+  'alt ArrowLeft': '\x1bb', 'alt ArrowRight': '\x1bf',
+};
+
 /**
  * Create the terminal emulator. The shell itself runs in Python; this only draws it and sends the keys.
  * @param {HTMLElement} parent where it is drawn
@@ -610,7 +617,8 @@ export function createTerminal(parent, onData, onResize) {
     lineHeight: 1.2,
     cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
     scrollback: 5000,
-    macOptionIsMeta: true,
+    // Option types characters, as on the keyboards where it is the only way to write @ # [ ] { }
+    macOptionIsMeta: false,
     theme: {
       background: token('--bg-term', '#17181b'), foreground: token('--text', '#d4d6db'),
       cursor: token('--accent', '#b4a9ff'), selectionBackground: token('--selection', '#3d3a6b'),
@@ -622,6 +630,19 @@ export function createTerminal(parent, onData, onResize) {
   terminal.loadAddon(fit);
   terminal.open(parent);
   terminal.onData(onData);
+
+  // the keys the emulator would leave out, or send as codes the shell prints as text
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.type !== 'keydown' || event.ctrlKey || event.shiftKey || event.metaKey === event.altKey) return true;
+    const name = `${event.metaKey ? 'meta' : 'alt'} ${event.key}`;
+    const clear = name === 'meta k';
+    if (!clear && !(name in MAC_KEYS)) return true;
+    event.preventDefault();
+    event.stopPropagation();
+    if (clear) terminal.clear();
+    else terminal.input(MAC_KEYS[name]);
+    return false;
+  });
   terminal.onResize(({ cols, rows }) => onResize(cols, rows));
 
   // follow the size of the panel; a hidden panel has no size and is left alone
