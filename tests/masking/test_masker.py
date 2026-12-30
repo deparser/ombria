@@ -109,6 +109,20 @@ def test_unmask_tolerates_case_and_spaces(masker):
     assert masker.unmask("Ciao < PERSON_1 >") == "Ciao Mario Rossi"
 
 
+def test_the_positions_are_those_of_the_values_put_back(masker):
+    """Only what replaced a placeholder has a position, not the same words written by the model."""
+    # a value the model wrote itself, a known placeholder in another form, one it invented, and a character outside
+    # the basic plane, which counts as one
+    masker.mask("Mi chiamo Mario Rossi.")
+    text, spans = masker.unmask_spans("🔒 Mario Rossi, < person_1 >, <PERSON_7> e <PERSON_1>")
+    assert text == "🔒 Mario Rossi, Mario Rossi, <PERSON_7> e Mario Rossi"
+    assert [text[start:end] for start, end in spans] == ["Mario Rossi"] * 2
+    assert [start for start, _ in spans] == [15, 41]
+
+    # nothing to put back, no positions
+    assert masker.unmask_spans("Ciao") == ("Ciao", [])
+
+
 def test_unknown_placeholders_are_reported_not_replaced(masker):
     """A placeholder invented by the model is left in place and reported."""
     # register one name

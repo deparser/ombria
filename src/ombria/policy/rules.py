@@ -42,7 +42,7 @@ LEVEL_MEANINGS: dict[Level, str] = {
     Level.HIDDEN: "Never read or listed. Invisible to the model.",
     Level.STRUCTURE: "Only fields, types and counts leave; the model works on it with scripts that run here.",
     Level.MASKED: "Read and masked: names, IBANs, phones and secrets become placeholders.",
-    Level.CLEAR: "Sent as is. Secrets are still masked.",
+    Level.CLEAR: "Sent as is, pages and pictures included. Secrets are still masked in the text, not in what is seen.",
 }
 
 

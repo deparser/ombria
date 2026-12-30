@@ -3242,7 +3242,10 @@ class AppApi:
             answer = self._gateway.send(message)
             if not answer.strip():
                 answer = "The model sent an empty answer. Ask again, or choose another model in the settings."
-            self._observer.emit({"type": "assistant", "text": answer, "meta": self._gateway.last_stats})
+            restored = self._gateway.last_restored
+            self._observer.emit(
+                {"type": "assistant", "text": answer, "restored": restored, "meta": self._gateway.last_stats}
+            )
         except TurnCancelled:
             self._record_flow({"step": "ended", "outcome": "stopped"})
             self._observer.emit({"type": "stopped"})

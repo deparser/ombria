@@ -893,12 +893,37 @@ class Masker:
         :param text: a text that may contain placeholders
         :return: the text with the original values, or the text unchanged when masking is disabled
         """
+        # the same work as below, without the positions
+        return self.unmask_spans(text)[0]
+
+    def unmask_spans(self, text: str) -> tuple[str, list[tuple[int, int]]]:
+        """
+        Do the same as ``unmask``, and tell where the original values are in the result.
+
+        The positions come from the placeholders, not from a search of the values: a value the model wrote by itself is
+        not one that was put back.
+
+        :param text: a text that may contain placeholders
+        :return: the text with the original values, and the start and end of each one in it
+        """
         # skip everything when masking is off
         if not self.enabled or not text:
-            return text
+            return text, []
 
-        # restore each placeholder that exists in the session
-        return PLACEHOLDER_PATTERN.sub(lambda match: self._restore(match), text)
+        # copy the text between the placeholders, and restore each one that exists in the session
+        pieces: list[str] = []
+        spans: list[tuple[int, int]] = []
+        length = last = 0
+        for match in PLACEHOLDER_PATTERN.finditer(text):
+            value = self.store.placeholders.get(self._canonical(match))
+            if value is None:
+                continue
+            before = text[last : match.start()]
+            start = length + len(before)
+            pieces += [before, value]
+            length, last = start + len(value), match.end()
+            spans.append((start, length))
+        return "".join([*pieces, text[last:]]), spans
 
     def find_unknown_placeholders(self, text: str) -> list[str]:
         """
@@ -1459,16 +1484,6 @@ class Masker:
 
         # return the placeholder of the value
         return placeholder
-
-    def _restore(self, match: re.Match[str]) -> str:
-        """
-        Return the original value for a placeholder match, or the matched text when it is unknown.
-
-        :param match: a match of ``PLACEHOLDER_PATTERN``
-        :return: the replacement text
-        """
-        # look the placeholder up in canonical form
-        return self.store.placeholders.get(self._canonical(match), match.group(0))
 
     @staticmethod
     def _canonical(match: re.Match[str]) -> str:

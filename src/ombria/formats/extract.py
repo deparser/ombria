@@ -21,11 +21,14 @@ MAX_PDF_PAGES = 200
 MAX_TEXT_CHARS = 1_000_000
 MAX_SHEET_ROWS = 100_000
 
+# the line before the text of each page
+PDF_PAGE_MARK = "--- page {} ---"
+
 # headers worth keeping in an email: everything else is routing noise
 EMAIL_HEADERS = ("From", "To", "Cc", "Date", "Subject")
 
 # extensions grouped by how they are handled
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic", ".heif"}
 
 
 class ExtractionError(Exception):
@@ -160,7 +163,7 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
         page_text = (page.extract_text() or "").strip()
         if not page_text:
             empty_pages.append(number)
-        blocks.append(f"--- page {number} ---\n{page_text}")
+        blocks.append(f"{PDF_PAGE_MARK.format(number)}\n{page_text}")
     if empty_pages:
         document.warnings.append(f"no text on pages {empty_pages}: probably scanned, OCR not available yet")
 

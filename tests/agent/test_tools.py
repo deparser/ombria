@@ -232,6 +232,49 @@ def test_level_four_files_are_marked_for_secrets_only(tmp_path):
     assert box.last_secrets_only
 
 
+@pytest.mark.parametrize("level", [3, 4])
+def test_only_a_level_four_picture_goes_to_the_model(tmp_path, monkeypatch, level):
+    """At level 3 the model gets the text of a picture, at level 4 the picture too, and never by a search or a script."""
+    from ombria.policy.rules import merge_layers
+
+    # a picture the system does not need to read
+    (tmp_path / "photo.png").write_bytes(b"picture")
+    monkeypatch.setattr("ombria.agent.tools.pictures_for_model", lambda path, start: ([f"data:{path.name}"], 1))
+    monkeypatch.setattr("ombria.formats.extract.ocr_image", lambda path: "Mario Rossi")
+    box = ToolBox(tmp_path, merge_layers([{"paths": {f"level{level}": ["photo.png"]}}]))
+    text = box.execute("read", {"path": "photo.png"})
+    assert "Mario Rossi" in text and ("as pictures, 1 to 1 of 1. " in text) == (level == 4)
+    assert box.last_pictures == (["data:photo.png"] if level == 4 else [])
+
+    # the next call starts clean, and a picture written by code that could read masked files stays here
+    box.execute("ls", {})
+    assert box.last_pictures == []
+    box._code_results.add("photo.png")
+    box.execute("read", {"path": "photo.png"})
+    assert box.last_pictures == []
+
+
+@pytest.mark.parametrize("level", [3, 4])
+def test_a_long_pdf_is_read_from_a_page(tmp_path, monkeypatch, level):
+    """The model asks for the next pages; at level 3 only their text comes."""
+    from ombria.formats.extract import ExtractedDocument
+    from ombria.policy.rules import merge_layers
+
+    # a file of twelve pages that shows ten at a time
+    (tmp_path / "long.pdf").write_bytes(b"pages")
+    body = "\n\n".join(f"--- page {number} ---\nwords {number}." for number in range(1, 13))
+    monkeypatch.setattr("ombria.agent.tools.extract_text", lambda file: ExtractedDocument("pdf", body))
+    shown = lambda path, start: ([f"data:{number}" for number in range(start, min(start + 10, 13))], 12)
+    monkeypatch.setattr("ombria.agent.tools.pictures_for_model", shown)
+    box = ToolBox(tmp_path, merge_layers([{"paths": {f"level{level}": ["*.pdf"]}}]))
+    first = box.execute("read", {"path": "long.pdf"})
+    assert ("1 to 10 of 12; to see the next ones, read it again with page 11" in first) == (level == 4)
+    rest = box.execute("read", {"path": "long.pdf", "page": 11})
+    assert "words 11." in rest and "words 12." in rest and "words 1." not in rest and "words 10." not in rest
+    assert box.last_pictures == (["data:11", "data:12"] if level == 4 else [])
+    assert box.execute("read", {"path": "long.pdf", "page": "last"}) == "error: page must be a number"
+
+
 def test_level_four_text_reaches_the_model_without_names_but_without_secrets(make_gateway, tmp_path):
     """Through the gateway, a level 4 file keeps its names while a token inside it is masked."""
     # a level 4 file with a name and a token, and a model that reads it

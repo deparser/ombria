@@ -109,6 +109,8 @@ not OpenAI-compatible are not supported yet.
 - **Change a message.** Under each of your messages, **Edit** opens it for changes and sends it again: the answers
   that followed are dropped, and the model never sees them again. **Regenerate**, under the last answer, asks for
   another answer to the same message. A message that was already replaced by a summary cannot be changed.
+- **What was protected.** In the answers, the private values that Ombria put back in place of a placeholder have a thin
+  yellow underline. A name without it was written by the model itself, for example because it read it in a level 4 file.
 - **What the model may do without asking** is the menu next to Send. *Ask before changes*: every change to a file,
   every script and git pull or commit asks first. *Auto-edit files*: `write`
   and `edit`, `move` and `copy` run without asking, the rest, `trash` included, still asks. *Auto-allow all*: files, deletions, scripts and git run
@@ -156,13 +158,13 @@ The same file gets a different card at each level. For each kind of file, the le
 | Kind of file | 1 Hidden | 2 Structure only | 3 Masked | 4 Clear |
 |---|---|---|---|---|
 | Table: csv, tsv | nothing | rows, columns, name, type and format of each column, empty cells | the text of the table, private values replaced | the text, only secrets replaced |
-| Workbook: xlsx, xls | nothing | the same, one card per sheet | the sheets as csv text, masked | the same, only secrets replaced |
+| Workbook: xlsx, xls | nothing | the same, one card per sheet | the sheets as csv text, masked | the same, only secrets replaced, and the pictures of an xlsx |
 | JSON, JSON lines | nothing | fields, types, how often each is present, lengths of arrays | the text, masked | the text, only secrets replaced |
 | Database: sqlite, db | nothing | tables, columns, types, row counts | not readable as text | not readable as text |
-| PDF, Word, email | nothing | pages (PDF), words, characters, pages without a text layer | the extracted text, masked | the extracted text, only secrets replaced |
+| PDF, Word, email | nothing | pages (PDF), words, characters, pages without a text layer | the extracted text, masked | **the pages (PDF) and the pictures in it, whole**, and the text, only secrets replaced |
 | Markdown | nothing | lines, words, characters, headings, list items, links, code blocks, table rows (never the titles) | the text, masked | the text, only secrets replaced |
 | Code, YAML, TOML, config | nothing | language, lines, blank lines, words, characters (never names of functions) | the text, masked | the text, only secrets replaced |
-| Image | nothing | size only | the text found in it (OCR), masked | the same, only secrets replaced |
+| Image | nothing | size only | the text found in it (OCR), masked | **the whole picture**, nothing masked in it, and its text |
 | Audio | nothing | size only | the transcript, masked | the same, only secrets replaced |
 | Binary, or too large | nothing | size only | not readable as text | not readable as text |
 
@@ -177,6 +179,12 @@ The tools follow the level:
 - **Levels 3 and 4:** `read`, `grep`, `write` and `edit` work as usual, and everything that leaves the computer goes
   through the masker. File and folder names stay as they are, so the model can work with them: a name that should
   not leave the computer belongs to a level 1 file or folder, which the model never sees.
+- **At level 4 the model sees the file.** Pictures, the pages of a PDF (scans too) and the pictures inside Word, xlsx
+  and email files leave whole, with the text. Nothing can be masked in them: names, faces and secrets are sent as they
+  are, so check what a file shows before you give level 4 to it, or to a folder. They are drawn again first, so the
+  place and the time a camera wrote in a photo do not leave. Ten pages go at a time, and the model asks for the next
+  ones. A model that takes no pictures gets the text only. The pictures are not kept with the saved chat, and in a long
+  chat the oldest ones stop being sent: the model reads the file again.
 - **`move` and `copy`** work on a file of any format or on a whole folder, after you confirm. They refuse level 1 files
   (and a folder that holds one or a link), and a destination
   that is more open than the source: a name or a folder can never make a file more visible to the model. Several can be
@@ -306,7 +314,8 @@ Optional parts:
 
 - `uv sync --extra audio` for local speech to text (faster-whisper). The model is fetched once with
   `python -m ombria.formats.audio --download`.
-- On macOS, text in images is read with the system Vision framework.
+- On macOS, text in images is read with the system Vision framework. At level 3 the model gets the words
+  in their rows and columns, never the picture itself, and handwriting is often misread: check the numbers.
 
 The app comes as a desktop app (`ombria-app`) and as a command line (`ombria`).
 
@@ -417,7 +426,7 @@ tool; if the model runs one as code, it stays in the sandbox. See [docs/tools.md
 
 The model never runs anything. It only writes requests for tools (`ls`, `read`, `grep`, `write`, `edit`, `move`, `copy`,
 `trash`, `git`, `bash`, `python`, skills and your own tools), and this program decides and executes them. So everything the model
-reads goes through the masker.
+reads goes through the masker, except the pages and the pictures of the files you put at level 4.
 
 Code runs in a macOS sandbox (Seatbelt, enforced by the kernel): no network and no DNS, writes only in the project, no
 reading of your other folders, of other programs' temporary files or of other processes, no clipboard, no keychain,

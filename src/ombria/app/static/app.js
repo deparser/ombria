@@ -4290,7 +4290,7 @@ import { createViewer } from './viewer.js';
     copy.addEventListener('click', () => copyText(whole, copy));
     const again = h('button', { class: 'quiet-btn accent regen', type: 'button', text: 'Regenerate', title: 'Ask the model for another answer to the same message' });
     again.addEventListener('click', resendLast);
-    const text = h('div', { class: 'assistant-text' }, [renderMarkdown(event.text)]);
+    const text = h('div', { class: 'assistant-text' }, [renderMarkdown(event.text, event.restored)]);
     return h('div', { class: 'answer' }, [
       text,
       ...results,

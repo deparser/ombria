@@ -9,6 +9,7 @@ from docx import Document
 
 from ombria.formats import extract
 from ombria.formats.extract import ExtractionError, extract_text
+from ombria.formats.ocr import OCR_ATTEMPTS, OcrUnavailableError, TextBox, arrange, ocr_image
 from tests.conftest import build_pdf
 
 
@@ -190,9 +191,31 @@ def test_missing_and_oversized_files(tmp_path, monkeypatch):
         extract_text(path)
 
 
+def test_the_words_of_an_image_keep_their_rows_and_columns():
+    """A form stays readable: each value on the row of its label and under the title of its column."""
+    # out of order, with small differences in height as in a photo taken by hand
+    boxes = [
+        TextBox("7,25", 0.72, 0.08, 0.31, 0.04),
+        TextBox("Left", 0.70, 0.08, 0.20, 0.02),
+        TextBox("Reading", 0.10, 0.14, 0.32, 0.02),
+        TextBox("Right", 0.40, 0.10, 0.205, 0.02),
+        TextBox("3,50", 0.41, 0.08, 0.30, 0.04),
+        TextBox("Signed", 0.11, 0.12, 0.60, 0.02),
+    ]
+    header, values, signature = arrange(boxes).split("\n")
+    assert header.split() == ["Right", "Left"] and values.split() == ["Reading", "3,50", "7,25"]
+    assert abs(header.index("Right") - values.index("3,50")) <= 1
+    assert abs(header.index("Left") - values.index("7,25")) <= 1
+
+    # what is nearly at the edge is at the edge, and pieces that are too long for their place never touch
+    assert signature == "Signed"
+    assert arrange([TextBox("a" * 300, 0.0, 0.5, 0.1, 0.1), TextBox("b", 0.5, 0.1, 0.1, 0.1)]) == "a" * 300 + "  b"
+    assert arrange([]) == ""
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="OCR uses the macOS Vision framework")
 def test_image_text_is_read_locally(tmp_path):
-    """A picture of a line of text comes back as text (fictional content)."""
+    """A picture of two rows of text comes back as text, each row on its line (fictional content)."""
     # draw the text into a png with the system drawing library
     from AppKit import (
         NSBitmapImageRep,
@@ -207,23 +230,25 @@ def test_image_text_is_read_locally(tmp_path):
     )
     from Foundation import NSMakeRect, NSMakeSize
 
-    image = NSImage.alloc().initWithSize_(NSMakeSize(900, 120))
+    image = NSImage.alloc().initWithSize_(NSMakeSize(900, 200))
     image.lockFocus()
     NSColor.whiteColor().set()
-    NSRectFill(NSMakeRect(0, 0, 900, 120))
+    NSRectFill(NSMakeRect(0, 0, 900, 200))
     attributes = {
         NSFontAttributeName: NSFont.systemFontOfSize_(40),
         NSForegroundColorAttributeName: NSColor.blackColor(),
     }
-    NSString.stringWithString_("Totale 45,90 euro").drawAtPoint_withAttributes_((20, 40), attributes)
-    bitmap = NSBitmapImageRep.alloc().initWithFocusedViewRect_(NSMakeRect(0, 0, 900, 120))
+    for text, place in {"Totale": (20, 40), "45,90": (600, 40), "Pane": (20, 120), "3,20": (600, 120)}.items():
+        NSString.stringWithString_(text).drawAtPoint_withAttributes_(place, attributes)
+    bitmap = NSBitmapImageRep.alloc().initWithFocusedViewRect_(NSMakeRect(0, 0, 900, 200))
     image.unlockFocus()
     path = tmp_path / "receipt.png"
     bitmap.representationUsingType_properties_(NSPNGFileType, {}).writeToFile_atomically_(str(path), True)
 
     # the text is extracted and no warning is needed
     result = extract_text(path)
-    assert "45,90" in result.text and result.warnings == []
+    assert [line.split() for line in result.text.split("\n")] == [["Pane", "3,20"], ["Totale", "45,90"]]
+    assert result.warnings == []
 
 
 def test_audio_is_transcribed_with_a_local_model(tmp_path, monkeypatch):
@@ -247,3 +272,45 @@ def test_audio_is_transcribed_with_a_local_model(tmp_path, monkeypatch):
     path.write_bytes(b"fake")
     result = extract_text(path)
     assert result.kind == "audio" and result.text == "Prima frase.\nSeconda frase."
+
+
+@pytest.mark.parametrize("failures", [1, OCR_ATTEMPTS])
+def test_a_picture_that_fails_once_is_read_again(monkeypatch, tmp_path, failures):
+    """The reader of the system can fail at its first use; a picture that keeps failing is reported."""
+    vision = pytest.importorskip("Vision")
+    tries = []
+
+    class Handler:
+        """A reader that fails the first times and then finds no text."""
+
+        alloc = classmethod(lambda cls: cls())
+
+        def initWithURL_options_(self, url, options):
+            """
+            Take the picture.
+
+            :param url: the picture
+            :param options: not used
+            :return: the reader
+            """
+            return self
+
+        def performRequests_error_(self, requests, error):
+            """
+            Count the try.
+
+            :param requests: not used
+            :param error: not used
+            :return: whether it worked, and the error
+            """
+            tries.append(1)
+            return len(tries) > failures, None
+
+    # one failure is not seen; more than that is an error
+    monkeypatch.setattr(vision, "VNImageRequestHandler", Handler)
+    if failures < OCR_ATTEMPTS:
+        assert ocr_image(tmp_path / "a.png") == ""
+    else:
+        with pytest.raises(OcrUnavailableError):
+            ocr_image(tmp_path / "a.png")
+    assert len(tries) == OCR_ATTEMPTS

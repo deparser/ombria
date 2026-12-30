@@ -143,6 +143,8 @@ export function outVerdict(step) {
   if (sent.startsWith('exit code:') && sent.includes('output withheld')) return { label: 'only the exit code leaves', tone: 'structure' };
   if (/^\[?(structure|table|fields)/i.test(sent) || sent.includes('fields (Table Schema)')) return { label: 'only the structure leaves', tone: 'structure' };
   const count = (step.swaps || []).length;
+  // nothing can be masked in a picture, which matters more than what was masked in the text beside it
+  if (step.picture) return { label: 'level 4: the whole pages or pictures leave', tone: 'clear' };
   // without a detector of names, a text with nothing masked is not a text with nothing private
   if (step.names_unchecked && !step.secrets_only) return unchecked(count);
   if (count) return { label: `Ombria masks ${count} ${count === 1 ? 'value' : 'values'}`, tone: 'masked' };

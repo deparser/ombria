@@ -45,7 +45,14 @@ from ombria.execution.sandbox import (
 )
 from ombria.formats.audio import AUDIO_EXTENSIONS
 from ombria.formats.cards import describe_file, summarize_file
-from ombria.formats.extract import IMAGE_EXTENSIONS, ExtractedDocument, ExtractionError, extract_text
+from ombria.formats.extract import (
+    IMAGE_EXTENSIONS,
+    PDF_PAGE_MARK,
+    ExtractedDocument,
+    ExtractionError,
+    extract_text,
+)
+from ombria.formats.preview import PreviewError, pictures_for_model
 from ombria.formats.structure import STRUCTURE_SUFFIXES, StructureError, describe_structure
 from ombria.formats.tables import TABLE_SUFFIXES, WORKBOOK_SUFFIXES, TableError, TableSchema, infer_schemas
 from ombria.masking.masker import ENTITY_LABELS
@@ -130,6 +137,12 @@ STRUCTURE_REFUSAL_NOTE = (
     "note: these files are structure-only, so they were closed to the code because `data` was false: {names}. "
     "They open with data=true: run the steps that need them again with data=true, and their output then stays with "
     "the user."
+)
+
+# Told to the user above the same error, which would look like something broken
+REFUSAL_FOR_USER = (
+    "Nothing is broken: Ombria kept the code away from {names}, because of the level you gave. The model is told, and "
+    "can go on another way.\n\n"
 )
 
 # The kinds of error told to the model when the code worked on the data; the message stays with the user.
@@ -424,6 +437,7 @@ class ToolBox:
         user only
     :ivar show_local: receives ``(title, text)`` with the full output of a command, for the user only, or None
     :ivar last_secrets_only: whether the last result comes only from level 4 files, so only secrets are masked
+    :ivar last_pictures: the pictures and pages that go to the model with the last result, as ``data:`` URLs
     :ivar before_change: called with the file just before ``write`` or ``edit`` changes it; returns the number of the
         saved copy, or None
     :ivar keep_copies: called with the copies of the data files a command changed, so the user can undo; returns the
@@ -466,6 +480,7 @@ class ToolBox:
         # receives the pictures a command made, ``[(name, content)]``, for the user only; only the app sets it
         self.show_images: Callable[[list[tuple[str, bytes]]], None] | None = None
         self.last_secrets_only = False
+        self.last_pictures: list[str] = []
         self.before_change: Callable[[Path], int | None] | None = None
         self.keep_copies: Callable[[dict[Path, bytes | None]], int | None] | None = None
         self.keep_moves: Callable[[list[tuple[Path | None, Path]]], int | None] | None = None
@@ -492,8 +507,8 @@ class ToolBox:
             _schema("ls", "List the files and folders of a directory.", {"path": "directory, default '.'"}, []),
             _schema(
                 "read",
-                "Read a text file, or the text of a PDF, Word, email or spreadsheet file.",
-                {"path": "file to read"},
+                "Read a text file, a picture, or the text of a PDF, Word, email or spreadsheet file.",
+                {"path": "file to read", "page": "for a long PDF, the page to start from, default 1"},
                 ["path"],
             ),
             _schema(
@@ -646,6 +661,7 @@ class ToolBox:
         """
         # run the tool and report problems as text, so the model can correct itself
         self.last_secrets_only = False
+        self.last_pictures = []
         try:
             if name not in self._tools:
                 raise ToolError(f"unknown tool '{name}'")
@@ -907,18 +923,29 @@ class ToolBox:
         entries = classify_tree(self.rules, self.root)
         return any(entry["level"] == level and not entry["is_dir"] for entry in entries)
 
-    def read(self, path: str) -> str:
+    def read(self, path: str, page: str = "1") -> str:
         """
-        Read a text file, or the extracted text of a PDF, docx, email or workbook with a one-line header.
+        Read a text file, or the extracted text of a PDF, docx, email, workbook or picture with a one-line header.
+
+        At level 4 everything that can be seen in the file is also sent as it is, in ``last_pictures``: the picture, the
+        pages of a PDF, the pictures inside a document or an email.
 
         :param path: the file, relative to the working directory
+        :param page: the page of a PDF to start from
         :return: the content, truncated after ``MAX_READ_CHARS`` characters
         :raises ToolError: if the path is outside the root, is not a file, is not text or cannot be extracted
         """
-        # the tool of the model always reads the file on disk
-        return self.read_as_model(path)
+        # a model can write a number as a text
+        try:
+            start = max(1, int(page))
+        except (TypeError, ValueError):
+            raise ToolError("page must be a number") from None
 
-    def read_as_model(self, path: str, text: str | None = None) -> str:
+        # the tool of the model always reads the file on disk; the pictures come last, when nothing can refuse any more
+        text = self.read_as_model(path, start=start)
+        return self._attach_pictures(self._resolve(path), start) + text if self.last_secrets_only else text
+
+    def read_as_model(self, path: str, text: str | None = None, start: int = 1) -> str:
         """
         Return what the ``read`` tool gives the model for a file, optionally for a text not yet saved.
 
@@ -927,6 +954,7 @@ class ToolBox:
 
         :param path: the file, relative to the working directory, which decides the level
         :param text: the content to use instead of the one on disk, or None to read the file
+        :param start: the page of a PDF to start from
         :return: the content, or the structure card of a table, truncated after ``MAX_READ_CHARS`` characters
         :raises ToolError: if the path is outside the root, is not a file, is not text or cannot be extracted
         """
@@ -945,6 +973,9 @@ class ToolBox:
         # return the text, cutting it when too long
         if text is None:
             text = self._read_content(file, path, with_header=True)
+            if start > 1:
+                header, mark, rest = text.partition(PDF_PAGE_MARK.format(start))
+                text = mark + rest if mark else header
         if len(text) > MAX_READ_CHARS:
             text = text[:MAX_READ_CHARS] + f"\n... truncated, {len(text) - MAX_READ_CHARS} more characters"
 
@@ -954,6 +985,30 @@ class ToolBox:
                 raise ToolError(f"the user kept the content of {path} on this computer")
             self._unseen_results.discard(self._name(file))
         return text
+
+    def _attach_pictures(self, file: Path, start: int) -> str:
+        """
+        Put what can be seen in a file beside the result, to go to the model whole: nothing can be masked in it.
+
+        :param file: a file whose level lets it leave in clear
+        :param start: the first page or picture
+        :return: a line that tells the model what it gets, or an empty text when there is nothing to see
+        """
+        # without the pictures the model still has the text
+        try:
+            self.last_pictures, total = pictures_for_model(file, start)
+        except PreviewError as error:
+            return f"[the file could not be sent as a picture: {error}]\n"
+        if not total:
+            return ""
+
+        # say which ones they are, and how to see the others
+        last = start + len(self.last_pictures) - 1
+        more = f"; to see the next ones, read it again with page {last + 1}" if last < total else ""
+        return (
+            f"[what can be seen in the file comes with this result as pictures, {start} to {last} of {total}{more}. "
+            "The text below was read from it by a program, and can have gaps and mistakes]\n"
+        )
 
     def _name(self, file: Path) -> str:
         """
@@ -1673,8 +1728,11 @@ class ToolBox:
             self._unseen_results |= set(result.changed_files)
 
         # the user always sees the whole output, the model only what the level allows
+        tables, hidden = self._refused_files(result, structure_closed=guarded and not works_on_data)
         if self.show_local is not None:
-            self.show_local(f"output of {name}", _full_output(result))
+            names = ", ".join([f"{path} (level 2)" for path in tables] + [f"{path} (level 1)" for path in hidden])
+            reason = REFUSAL_FOR_USER.format(names=names) if names else ""
+            self.show_local(f"output of {name}", reason + _full_output(result))
 
         # the pictures are for the user only; the model is told how many, never their names, which could hold values
         if result.images and self.show_images is not None:
@@ -1689,7 +1747,11 @@ class ToolBox:
         if result.images:
             shown = "shown to the user" if self.show_images is not None else "not shown: only the app displays them"
             description += f"\npictures: {shown}"
-        notes = self._refusal_notes(result, structure_closed=guarded and not works_on_data)
+
+        # the model learns why a file was closed; the structure-only ones come first, as it can open them, and the hidden
+        # ones are never named back
+        notes = [STRUCTURE_REFUSAL_NOTE.format(names=", ".join(tables))] if tables else []
+        notes += [HIDDEN_REFUSAL_NOTE] if hidden else []
         return "\n".join([description, *notes] + ([review] if review else []))
 
     def _release_output(self, name: str, result: SandboxResult) -> bool:
@@ -1897,42 +1959,31 @@ class ToolBox:
         self.withheld[Level.STRUCTURE] += 1
         return message
 
-    def _refusal_notes(self, result: SandboxResult, structure_closed: bool) -> list[str]:
+    def _refused_files(self, result: SandboxResult, structure_closed: bool) -> tuple[list[str], list[str]]:
         """
-        Explain to the model why the code could not open some files, when the output shows a refused access to them.
+        Find the files the code could not open because of their level, when the output shows a refused access to them.
 
-        Without this the model only sees "Operation not permitted" and cannot tell a file the user hid from a
-        structure-only file that opens with the data flag.
+        Without this the output only says "Operation not permitted", which does not tell a file the user hid from a
+        structure-only file that opens with the data flag, nor either of them from a fault.
 
         :param result: the result of the sandbox
         :param structure_closed: whether the structure-only files were closed to the code
-        :return: one note per kind of closed file found in the output, or nothing
+        :return: the structure-only files and the hidden ones that the output names
         """
         # nothing to explain when no access was refused
         output = f"{result.stdout}\n{result.stderr}"
         if not REFUSED_ACCESS.search(output):
-            return []
+            return [], []
 
         # a closed path counts when the output names it, alone or as the folder of a file below it
         def named(relative: str) -> bool:
             return re.search(rf"(?<![\w.-]){re.escape(relative)}(?![\w.-])", output) is not None
 
-        # the structure-only files come first, as the model can open them; their names are already known
-        entries = classify_tree(self.rules, self.root)
-        notes = []
-        if structure_closed:
-            tables = [
-                entry["path"]
-                for entry in entries
-                if entry["level"] == Level.STRUCTURE and not entry["is_dir"] and named(entry["path"])
-            ]
-            if tables:
-                notes.append(STRUCTURE_REFUSAL_NOTE.format(names=", ".join(tables)))
-
-        # the hidden paths are never named back
-        if any(named(entry["path"]) for entry in entries if entry["level"] == Level.HIDDEN):
-            notes.append(HIDDEN_REFUSAL_NOTE)
-        return notes
+        # the structure-only files are open when the code works on the data
+        found = [entry for entry in classify_tree(self.rules, self.root) if named(entry["path"])]
+        tables = [entry["path"] for entry in found if entry["level"] == Level.STRUCTURE and not entry["is_dir"]]
+        hidden = [entry["path"] for entry in found if entry["level"] == Level.HIDDEN]
+        return tables if structure_closed else [], hidden
 
     def _structure_paths(self) -> list[Path]:
         """

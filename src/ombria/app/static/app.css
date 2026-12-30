@@ -620,6 +620,8 @@ body.resizing.h { cursor: row-resize; }
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .assistant-text { font-size: var(--fs-chat); line-height: var(--lh-body); color: var(--text-bright); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* a private value put back in an answer: the same line as in the flow view, on the faint tint of the Masked level */
+.restored { padding: 0 1px; border-radius: var(--radius-xs); background: var(--c-tint); color: inherit; box-shadow: inset 0 -1px 0 var(--c); }
 .answer { display: flex; flex-direction: column; gap: var(--space-sm); }
 .answer-foot { display: flex; align-items: center; gap: var(--space-sm); }
 .answer-meta { font-size: var(--fs-meta); color: var(--text-dim); }

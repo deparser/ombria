@@ -6,9 +6,12 @@ import json
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+
+import openai
 
 from ombria.agent.providers import DEFAULT_PROVIDER, Provider, SetupError, shape_request
 from ombria.agent.tools import ToolBox, parse_arguments
@@ -60,9 +63,50 @@ EMPTY_ANSWER_NUDGE = "Your last reply was empty. Answer the user now, in plain t
 # History key that marks a tool result made of level 4 files: only secrets are masked in it. Never sent.
 SECRETS_ONLY_KEY = "secrets_only"
 
+# History key that ties a tool result to its pictures. They stay in memory: a saved chat does not have them.
+PICTURE_KEY = "picture"
+
+# a tool result can only be a text for most services, so its pictures come right after it, with these words
+PICTURES_NOTE = "The pictures of the tool results above, in the same order."
+PICTURE_REFUSED_NOTE = "\n[the pictures were not sent: this model cannot see them]"
+PICTURE_GONE_NOTE = "\n[the pictures are no longer here: read the file again to see them]"
+
+# how a service says that a model takes no pictures, or not this one
+PICTURE_REFUSALS = frozenset({400, 404, 413, 415, 422})
+TOO_LARGE = 413
+
+# how many characters of pictures a request may carry: services refuse one of about 30 millions
+MAX_PICTURE_CHARS = 20_000_000
+
 
 # Logger of the gateway: events and durations only, never a message.
 log = logging.getLogger(__name__)
+
+
+def _wire_messages(messages: list[dict[str, Any]], pictures: bool) -> list[dict[str, Any]]:
+    """
+    Write the messages in the form every service takes: the pictures of the tool results follow them, in one message.
+
+    :param messages: the masked messages, with the pictures beside their results
+    :param pictures: false to leave the pictures out and say so to the model
+    :return: the messages to send
+    """
+    wire: list[dict[str, Any]] = []
+    waiting: list[dict[str, Any]] = []
+    for message in [*messages, None]:
+        # the results of one round stay together, right after the calls
+        if waiting and (message is None or message["role"] != "tool"):
+            wire.append({"role": "user", "content": [{"type": "text", "text": PICTURES_NOTE}, *waiting]})
+            waiting = []
+        if message is None:
+            break
+        plain = {key: value for key, value in message.items() if key != PICTURE_KEY}
+        if PICTURE_KEY in message and pictures:
+            waiting += [{"type": "image_url", "image_url": {"url": picture}} for picture in message[PICTURE_KEY]]
+        elif PICTURE_KEY in message:
+            plain["content"] += PICTURE_REFUSED_NOTE
+        wire.append(plain)
+    return wire
 
 
 def date_line(now: datetime) -> str:
@@ -106,6 +150,7 @@ class Gateway:
     :ivar last_request: the masked messages sent in the last call, exactly as they left the computer
     :ivar last_response: the text received in the last call, before unmasking
     :ivar last_unknown: placeholders in the last response that do not exist in the session
+    :ivar last_restored: where the values put back are in the last answer, as start and end positions
     """
 
     def __init__(
@@ -166,10 +211,15 @@ class Gateway:
         self.last_request: list[dict[str, Any]] = []
         self.last_response = ""
         self.last_unknown: list[str] = []
+        self.last_restored: list[tuple[int, int]] = []
 
         # the instruction files of the last request with their level, and the ones the flow view was last told of
         self.last_instruction_files: list[dict[str, Any]] = []
         self._reported_files: list[dict[str, Any]] | None = None
+
+        # the pictures of the tool results by their key in the history, and the models that turned out not to take any
+        self._pictures: dict[str, list[str]] = {}
+        self._blind_models: set[tuple[str, str]] = set()
 
         # how the last call went, for the window: seconds, provider, finish reason and token counts
         self.last_stats: dict[str, Any] = {}
@@ -244,7 +294,7 @@ class Gateway:
                 self.last_response = message.content or ""
 
                 # restore the private values and keep the answer in clear text
-                answer = self.masker.unmask(self.last_response)
+                answer, self.last_restored = self.masker.unmask_spans(self.last_response)
                 self.last_unknown = self.masker.find_unknown_placeholders(self.last_response)
                 entry: dict[str, Any] = {"role": "assistant", "content": answer}
                 tool_calls = (message.tool_calls or []) if use_tools else []
@@ -288,14 +338,16 @@ class Gateway:
                             "\nnote: this is the same result as before. Do not repeat the call: answer the "
                             "user with what you have, and say what you could not see."
                         )
-                    self.history.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": output,
-                            SECRETS_ONLY_KEY: self.tools.last_secrets_only,
-                        }
-                    )
+                    result = {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": output,
+                        SECRETS_ONLY_KEY: self.tools.last_secrets_only,
+                    }
+                    if self.tools.last_pictures:
+                        result[PICTURE_KEY] = uuid.uuid4().hex
+                        self._pictures[result[PICTURE_KEY]] = self.tools.last_pictures
+                    self.history.append(result)
         except TurnCancelled:
             log.info("turn stopped by the user")
             del self.history[turn_start:]
@@ -375,6 +427,7 @@ class Gateway:
                     "clear": item["content"],
                     "sent": sent,
                     "secrets_only": bool(item.get(SECRETS_ONLY_KEY)),
+                    "picture": PICTURE_KEY in self.last_request[index + offset] and self._sees_pictures(),
                     "names_unchecked": self._names_unchecked(),
                     "swaps": self.masker.swaps(sent, item["content"]),
                 }
@@ -535,7 +588,8 @@ class Gateway:
         """
         Build the messages to send: the system prompt, when masking is on, and the masked history.
 
-        The content of every message, including tool results, and the arguments of every tool call are masked.
+        The content of every message, including tool results, and the arguments of every tool call are masked. The
+        pictures of a level 4 file stay beside its result, and ``_wire_messages`` puts them in the form services take.
 
         :return: the masked messages
         """
@@ -545,11 +599,27 @@ class Gateway:
         # explain the placeholders to the model only when there are some
         messages = [{"role": "system", "content": self._system_prompt()}] if self.masker.enabled else []
 
+        # forget the pictures of the messages that are gone
+        kept = [item[PICTURE_KEY] for item in self.history if item.get(PICTURE_KEY) in self._pictures]
+        self._pictures = {key: self._pictures[key] for key in kept}
+
+        # the newest ones go, as many as fit; the model can read an older file again
+        going, size = set(), 0
+        for key in reversed(kept):
+            size += sum(map(len, self._pictures[key]))
+            if going and size > MAX_PICTURE_CHARS:
+                break
+            going.add(key)
+
         # mask every message of the history
         for item in self.history:
             only = ("SECRET",) if item.get(SECRETS_ONLY_KEY) else None
-            masked = {key: value for key, value in item.items() if key != SECRETS_ONLY_KEY}
+            masked = {key: value for key, value in item.items() if key not in (SECRETS_ONLY_KEY, PICTURE_KEY)}
             masked["content"] = self.masker.mask(item["content"], only)
+            if item.get(PICTURE_KEY) in going:
+                masked[PICTURE_KEY] = self._pictures[item[PICTURE_KEY]]
+            elif PICTURE_KEY in item:
+                masked["content"] += PICTURE_GONE_NOTE
             if "tool_calls" in item:
                 masked["tool_calls"] = [self._mask_tool_call(call) for call in item["tool_calls"]]
             messages.append(masked)
@@ -658,8 +728,7 @@ class Gateway:
         started = time.monotonic()
         log.info("model call: %s, %d messages, tools %s", self.model, len(messages), "on" if use_tools else "off")
         try:
-            response = self._unless_cancelled(
-                functools.partial(self.client.chat.completions.create, model=self.model, messages=messages, **options))
+            response = self._create(messages, options)
         except TurnCancelled:
             log.info("model call abandoned after %.1f s", time.monotonic() - started)
             raise
@@ -689,6 +758,53 @@ class Gateway:
             getattr(response, "provider", "?"),
         )
         return message
+
+    def _sees_pictures(self) -> bool:
+        """
+        Tell whether the model in use takes pictures, as far as is known.
+
+        :return: false once it refused one
+        """
+        return (self.provider.id, self.model) not in self._blind_models
+
+    def _create(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> Any:
+        """
+        Send a request, and send it again without its pictures when the model does not take them.
+
+        :param messages: the masked messages, with the pictures beside their results
+        :param options: the other arguments of the request
+        :return: the response
+        :raises TurnCancelled: if the user stops the turn while the model is answering
+        :raises Exception: any error of the request
+        """
+
+        def create(pictures: bool) -> Any:
+            """
+            Send the request.
+
+            :param pictures: whether the pictures go with it
+            :return: the response
+            """
+            wire = _wire_messages(messages, pictures)
+            return self._unless_cancelled(
+                functools.partial(self.client.chat.completions.create, model=self.model, messages=wire, **options)
+            )
+
+        # the usual request
+        if not self._sees_pictures() or not any(PICTURE_KEY in message for message in messages):
+            return create(False)
+
+        # the text found in the picture is enough to go on; only an answer without it shows that it was the reason
+        try:
+            return create(True)
+        except openai.APIStatusError as error:
+            if error.status_code not in PICTURE_REFUSALS:
+                raise
+            log.info("status %d with a picture, trying without", error.status_code)
+            response = create(False)
+            if error.status_code != TOO_LARGE:
+                self._blind_models.add((self.provider.id, self.model))
+            return response
 
     def _unless_cancelled(self, request: Callable[[], Any]) -> Any:
         """

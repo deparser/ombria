@@ -854,6 +854,21 @@ def test_app_reports_a_catalog_that_cannot_be_read(workdir, analyzer, monkeypatc
     assert "catalog" in api.models()["error"]
 
 
+def test_an_answer_says_where_the_real_values_were_put_back(workdir, analyzer):
+    # the model writes one placeholder, and a name of its own that nobody masked
+    api, _ = make_api(workdir, analyzer, ["Dear <PERSON_1>, from Ombria."])
+    api.send(f"Write to {NAME}")
+    events = collect(api, lambda event: event["type"] == "done")
+    answer = next(event for event in events if event["type"] == "assistant")
+    assert [answer["text"][start:end] for start, end in answer["restored"]] == [NAME]
+
+    # the saved chat keeps the positions, so the answer looks the same when it is opened again
+    chat = api.chats()["current"]
+    api.new_chat()
+    saved = api.open_chat(chat)["events"][-1]
+    assert [saved["text"][start:end] for start, end in saved["restored"]] == [NAME]
+
+
 def test_chats_are_saved_resumed_archived_and_deleted(workdir, analyzer):
     api, client = make_api(workdir, analyzer, ["First answer.", "Second answer.", "Back again."])
     assert api.chats() == {"chats": [], "current": None}

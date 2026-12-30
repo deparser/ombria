@@ -408,6 +408,8 @@ def test_hidden_and_structure_refusals_keep_the_data_flag_first(tmp_path, runner
         f"cat: {tmp_path.resolve()}/.env: Operation not permitted\n"
         "PermissionError: [Errno 1] Operation not permitted: 'people.csv'\n",
     )
+    shown = []
+    box.show_local = lambda title, text: shown.append(text)
     answer = box.execute("bash", {"command": "cat .env; python3 read.py"})
 
     # the table note comes first; the hidden note speaks of the hidden files only, and never names them
@@ -415,6 +417,11 @@ def test_hidden_and_structure_refusals_keep_the_data_flag_first(tmp_path, runner
     assert len(notes) == 2 and "people.csv" in notes[0] and "data=true" in notes[0]
     assert "hidden from you" in notes[1] and ".env" not in notes[1] and "go on with the others" in notes[1]
     assert "changes nothing" not in answer
+
+    # the user reads that nothing is broken, with the names, before the error itself
+    reason, output = shown[0].split("exit code: 1")
+    assert "Nothing is broken" in reason and "people.csv (level 2), .env (level 1)" in reason
+    assert "Operation not permitted" in output
 
 
 def test_pictures_go_to_the_user_and_only_their_existence_to_the_model(tmp_path: Path) -> None:

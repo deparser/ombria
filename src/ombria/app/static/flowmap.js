@@ -34,7 +34,7 @@ const BLOCKS = {
   },
   files: {
     box: [286, 58, 180, 74], title: 'Your files', lines: ['each file has a level'],
-    about: 'Level 1: the model does not even see it. Level 2: only the structure leaves. Level 3: names and other private values are masked. Level 4: leaves in clear, only the secrets are masked.',
+    about: 'Level 1: the model does not even see it. Level 2: only the structure leaves. Level 3: names and other private values are masked. Level 4: leaves in clear, only the secrets are masked, and pages and pictures leave whole.',
   },
   sandbox: {
     box: [206, 372, 180, 84], title: 'Sandbox', lines: ['runs the code of the model', 'no internet'],
@@ -237,12 +237,12 @@ function scenes(step) {
   if (step.step === 'sent') {
     const verdict = outVerdict(step);
     const count = (step.swaps || []).length;
-    const label = { masked: count ? `${count} masked` : 'changed', structure: 'structure only', clear: step.secrets_only ? 'in clear' : 'nothing private found',
+    const label = { masked: count ? `${count} masked` : 'changed', structure: 'structure only', clear: step.picture ? 'whole pages' : step.secrets_only ? 'in clear' : 'nothing private found',
       unchecked: 'names not checked' }[verdict.tone];
     const guard = {
       masked: count ? `${hiddenValues(count)} before leaving Ombria.` : 'Ombria changed the text before it left.',
       structure: 'The values stay on this computer. The model only learns the shape or the outcome.',
-      clear: step.secrets_only ? 'You chose level 4 for this: only the secrets are masked.' : 'Ombria checked the text and found nothing to mask.',
+      clear: step.picture ? 'You chose level 4 for this file: its pages or pictures leave whole, and nothing can be masked in them.' : step.secrets_only ? 'You chose level 4 for this: only the secrets are masked.' : 'Ombria checked the text and found nothing to mask.',
       unchecked: 'The detector of names was not available: names may have left in clear.',
     }[verdict.tone];
     const out = (title) => move('ombria', 'model', label, verdict.tone, title, guard, step.sent);

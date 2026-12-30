@@ -1,11 +1,15 @@
 """Tests for the gateway. The client is a fake, so nothing goes on the network."""
 
+import json
 from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 
 from ombria.agent.providers import SetupError
-from tests.conftest import FakeClient
+from ombria.agent.tools import ToolBox
+from tests.conftest import FakeClient, tool_call
 
 IBAN = "IT60X0542811101000000123456"
 
@@ -169,3 +173,95 @@ def test_nothing_is_sent_while_names_cannot_be_detected_unless_the_user_accepts(
 
     # and the view of what was sent knows that names were not looked for
     assert all(step["names_unchecked"] for step in steps if step["step"] == "sent")
+
+
+@pytest.fixture
+def picture_box(tmp_path, monkeypatch):
+    """
+    Build tools for a folder with two level 4 pictures, whose text has a name.
+
+    :return: the tools
+    """
+    from ombria.policy.rules import merge_layers
+
+    # the pictures are never read by the system
+    for name in ("a.png", "b.png"):
+        (tmp_path / name).write_bytes(b"picture")
+    monkeypatch.setattr("ombria.agent.tools.pictures_for_model", lambda path, start: ([f"data:{path.name}"], 1))
+    monkeypatch.setattr("ombria.formats.extract.ocr_image", lambda path: "Mario Rossi")
+    return ToolBox(tmp_path, merge_layers([{"paths": {"level4": ["*.png"]}}]))
+
+
+def test_pictures_follow_the_results_of_their_round(make_gateway, picture_box):
+    """The results stay together, the pictures come after them, and only memory holds them."""
+    # two pictures in one round, then another message
+    calls = [tool_call("read", {"path": "a.png"}, "c1"), tool_call("read", {"path": "b.png"}, "c2")]
+    gateway, client = make_gateway([calls, "seen", "again"], tools=picture_box)
+    steps = []
+    gateway.on_flow = steps.append
+    assert gateway.send("look") == "seen"
+    messages = client.requests[1]["messages"]
+    assert [message["role"] for message in messages][-4:] == ["assistant", "tool", "tool", "user"]
+    urls = [part["image_url"]["url"] for part in messages[-1]["content"] if part["type"] == "image_url"]
+    assert urls == ["data:a.png", "data:b.png"] and all("picture" not in message for message in messages)
+    assert [step["picture"] for step in steps if step["step"] == "sent"] == [False, True, True]
+
+    # the next message sends them again, in the same place
+    gateway.send("and now?")
+    assert client.requests[2]["messages"][: len(messages)] == messages
+
+    # what is saved with the chat has no picture; a chat opened again tells the model so
+    assert "data:" not in json.dumps(gateway.history)
+    other, client = make_gateway(["ok"], tools=picture_box)
+    other.history = json.loads(json.dumps(gateway.history))
+    other.send("go on")
+    assert "data:" not in str(client.requests[0]["messages"])
+    assert str(client.requests[0]["messages"]).count("no longer here") == 2
+
+
+def test_a_model_that_takes_no_pictures_gets_the_text(make_gateway, picture_box):
+    """A refusal is tried again without the picture, once for each model; another error is not."""
+
+    def refusal(status):
+        """
+        Build the error of a service.
+
+        :param status: the HTTP status
+        :return: the error
+        """
+        response = httpx.Response(status, request=httpx.Request("POST", "https://llm.example.invalid"))
+        return openai.APIStatusError("no", response=response, body=None)
+
+    # refused with the picture, accepted without, and not offered again
+    call = [tool_call("read", {"path": "a.png"})]
+    gateway, client = make_gateway([call, refusal(404), "text only", "fine"], tools=picture_box)
+    assert gateway.send("look") == "text only"
+    gateway.send("more")
+    assert ["data:a.png" in str(request["messages"]) for request in client.requests] == [False, True, False, False]
+    assert "cannot see them" in str(client.requests[3]["messages"])
+
+    # a limit is not a refusal of the picture
+    gateway, client = make_gateway([call, refusal(429)], tools=picture_box)
+    with pytest.raises(openai.APIStatusError):
+        gateway.send("look")
+    assert len(client.requests) == 2
+
+
+def test_too_many_pictures_leave_the_oldest_behind(make_gateway, picture_box, monkeypatch):
+    """A request stays below the size a service takes, and one that is too large says nothing of the model."""
+    # room for one picture only
+    monkeypatch.setattr("ombria.agent.gateway.MAX_PICTURE_CHARS", 15)
+    calls = [tool_call("read", {"path": "a.png"}, "c1"), tool_call("read", {"path": "b.png"}, "c2")]
+    gateway, client = make_gateway([calls, "seen"], tools=picture_box)
+    gateway.send("look")
+    sent = client.requests[1]["messages"]
+    assert "data:a.png" not in str(sent) and "data:b.png" in str(sent)
+    assert "no longer here" in sent[-3]["content"] and "no longer here" not in sent[-2]["content"]
+
+    # the next request tries again with the pictures
+    response = httpx.Response(413, request=httpx.Request("POST", "https://llm.example.invalid"))
+    large = openai.APIStatusError("no", response=response, body=None)
+    gateway, client = make_gateway([calls[:1], large, "text only", "fine"], tools=picture_box)
+    assert gateway.send("look") == "text only"
+    gateway.send("more")
+    assert "data:a.png" in str(client.requests[3]["messages"])

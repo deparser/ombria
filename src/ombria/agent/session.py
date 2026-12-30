@@ -8,7 +8,7 @@ from typing import Any
 
 from presidio_analyzer import AnalyzerEngine
 
-from ombria.agent.gateway import Gateway
+from ombria.agent.gateway import PICTURE_KEY, Gateway
 from ombria.agent.providers import DEFAULT_PROVIDER, Provider
 from ombria.agent.tools import Confirm, ShowLocal, ToolBox
 from ombria.core.masking import (
@@ -102,6 +102,8 @@ def format_request(gateway: Gateway) -> list[str]:
     lines = []
     for message in gateway.last_request:
         lines.append(f"[{message['role']}] {message['content']}")
+        if message.get(PICTURE_KEY):
+            lines.append(f"  with {len(message[PICTURE_KEY])} whole pictures or pages, where nothing is masked")
         lines += [
             f"  tool call: {call['function']['name']} {call['function']['arguments']}"
             for call in message.get("tool_calls", [])
